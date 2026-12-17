@@ -63,13 +63,6 @@ export interface RemoteFileEntry {
   modified: string;
 }
 
-export interface RemoteFileContent {
-  path: string;
-  content: string;
-  encoding: string;
-  size: number;
-}
-
 export interface TerminalTab {
   id: string; // frontend tab id
   sessionId: string | null; // backend PTY session id

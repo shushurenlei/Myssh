@@ -11,7 +11,6 @@ import type {
   ProbeExecutionResult,
   ProbePreview,
   RedactionResult,
-  RemoteFileContent,
   RemoteFileEntry,
   SftpTarget,
   SshHostConfig,

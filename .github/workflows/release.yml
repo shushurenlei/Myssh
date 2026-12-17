@@ -18,13 +18,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Generate release notes
         id: notes
         shell: bash
         run: |
           CURRENT_TAG="${GITHUB_REF_NAME}"
-          TAG_MSG="$(git for-each-ref --format='%(contents)' "refs/tags/${CURRENT_TAG}" | sed '/^[[:space:]]*$/d' || true)"
+          TAG_TYPE="$(git cat-file -t "refs/tags/${CURRENT_TAG}" 2>/dev/null || true)"
+          TAG_MSG=""
+          if [ "${TAG_TYPE}" = "tag" ]; then
+            TAG_MSG="$(git for-each-ref --format='%(contents)' "refs/tags/${CURRENT_TAG}" | sed '/^[[:space:]]*$/d' || true)"
+          fi
 
           if [ -n "${TAG_MSG}" ]; then
             NOTES="${TAG_MSG}"
