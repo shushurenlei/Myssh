@@ -16,6 +16,36 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate release notes
+        id: notes
+        shell: bash
+        run: |
+          CURRENT_TAG="${GITHUB_REF_NAME}"
+          TAG_MSG="$(git for-each-ref --format='%(contents)' "refs/tags/${CURRENT_TAG}" | sed '/^[[:space:]]*$/d' || true)"
+
+          if [ -n "${TAG_MSG}" ]; then
+            NOTES="${TAG_MSG}"
+          else
+            PREV_TAG="$(git tag --sort=-v:refname | grep -v "^${CURRENT_TAG}$" | head -n 1 || true)"
+            if [ -n "${PREV_TAG}" ]; then
+              NOTES="$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:'- %s' | grep -v '^- chore(release):' || true)"
+            else
+              NOTES="$(git log -n 10 --no-merges --pretty=format:'- %s' || true)"
+            fi
+          fi
+
+          if [ -z "${NOTES}" ]; then
+            NOTES="- 常规维护与稳定性优化"
+          fi
+
+          {
+            echo "body<<EOF"
+            echo "${NOTES}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -45,11 +75,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "MySSH v__VERSION__"
-          releaseBody: |
-            ## MySSH v__VERSION__
-
-            - macOS (Apple Silicon): 下载 `.dmg` 安装，或在已安装客户端的「偏好设置 → 软件更新」中直接在线更新。
-            - 首次从 GitHub 下载未公证安装包如遇系统拦截，可执行 `xattr -cr /Applications/MySSH.app`。
+          releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true

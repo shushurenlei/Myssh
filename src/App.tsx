@@ -52,6 +52,7 @@ import { SftpPanel } from "./components/SftpPanel";
 import { SnippetsPanel } from "./components/SnippetsPanel";
 import { HostModal } from "./components/HostModal";
 import { SettingsModal } from "./components/SettingsModal";
+import { UpdateModal } from "./components/UpdateModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { StatusBar } from "./components/StatusBar";
 import { DockLayout } from "./components/DockLayout";
@@ -244,6 +245,7 @@ export function App() {
   const { settings, effectiveDark, updateSettings } = useAppSettings();
   const updater = useAppUpdater();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [publicKeysOpen, setPublicKeysOpen] = useState(false);
   const [searchToggleTick, setSearchToggleTick] = useState(0);
@@ -1067,6 +1069,7 @@ export function App() {
             showToast("已重新加载 ~/.ssh/config");
           }}
           onOpenSettings={() => setSettingsOpen(true)}
+          onOpenUpdateModal={() => setUpdateModalOpen(true)}
           onCollapse={() => updateSettings({ sidebarCollapsed: true })}
           refreshing={refreshing}
           updater={updater}
@@ -1448,6 +1451,14 @@ export function App() {
           updater={updater}
           onUpdate={updateSettings}
           onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {/* Software Update Detail Modal */}
+      {updateModalOpen && updater.availableVersion && (
+        <UpdateModal
+          updater={updater}
+          onClose={() => setUpdateModalOpen(false)}
         />
       )}
 

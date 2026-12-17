@@ -20,7 +20,7 @@ export interface AppUpdaterState {
   downloadedBytes: number;
   totalBytes: number | null;
   error: string | null;
-  checkForUpdates: (silent?: boolean) => Promise<void>;
+  checkForUpdates: (silent?: boolean) => Promise<boolean>;
   installUpdate: () => Promise<void>;
 }
 
@@ -42,8 +42,8 @@ export function useAppUpdater(): AppUpdaterState {
       .catch(() => setCurrentVersion("0.1.0"));
   }, []);
 
-  const checkForUpdates = useCallback(async (silent = false) => {
-    if (checkingRef.current) return;
+  const checkForUpdates = useCallback(async (silent = false): Promise<boolean> => {
+    if (checkingRef.current) return false;
     checkingRef.current = true;
     if (!silent) {
       setStatus("checking");
@@ -63,17 +63,20 @@ export function useAppUpdater(): AppUpdaterState {
         setReleaseNotes(update.body?.trim() || null);
         setStatus("available");
         setError(null);
+        return true;
       } else if (!silent) {
         setAvailableVersion(null);
         setReleaseNotes(null);
         setStatus("up-to-date");
       }
+      return false;
     } catch (err) {
       if (!silent) {
         const msg = err instanceof Error ? err.message : String(err);
         setError(msg);
         setStatus("error");
       }
+      return false;
     } finally {
       checkingRef.current = false;
     }

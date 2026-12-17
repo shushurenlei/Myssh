@@ -36,6 +36,7 @@ interface SidebarProps {
   onAddHost: () => void;
   onRefresh: () => void;
   onOpenSettings: () => void;
+  onOpenUpdateModal: () => void;
   onCollapse: () => void;
   refreshing: boolean;
   updater: AppUpdaterState;
@@ -56,6 +57,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onAddHost,
   onRefresh,
   onOpenSettings,
+  onOpenUpdateModal,
   onCollapse,
   refreshing,
   updater,
@@ -393,12 +395,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {updater.status === "available" && updater.availableVersion ? (
           <button
             type="button"
-            onClick={() => updater.installUpdate()}
-            title={
-              updater.releaseNotes
-                ? `点击立即更新到 v${updater.availableVersion}\n\n${updater.releaseNotes}`
-                : `点击立即更新到 v${updater.availableVersion} 并重启`
-            }
+            onClick={onOpenUpdateModal}
+            title={`查看 v${updater.availableVersion} 更新内容`}
             className="btn-press inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-medium text-[10px] shadow-sm transition-colors"
           >
             <ArrowUpCircle className="w-3 h-3" />
@@ -425,7 +423,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             type="button"
             disabled={updater.status === "checking"}
-            onClick={() => updater.checkForUpdates(false)}
+            onClick={async () => {
+              const found = await updater.checkForUpdates(false);
+              if (found) onOpenUpdateModal();
+            }}
             title={
               updater.status === "error" && updater.error
                 ? `检查更新失败: ${updater.error}（点击重试）`
