@@ -34,6 +34,7 @@ interface SidebarProps {
   onOpenSettings: () => void;
   onCollapse: () => void;
   refreshing: boolean;
+  hasUpdate?: boolean;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -53,6 +54,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenSettings,
   onCollapse,
   refreshing,
+  hasUpdate = false,
 }) => {
   const [search, setSearch] = useState("");
   const [expandedGroups, setExpandedGroups] = useState<
@@ -261,10 +263,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
           <button
             onClick={onOpenSettings}
-            className="btn-press p-1.5 rounded-lg hover:bg-white/80 dark:hover:bg-[#161E2E] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 transition-colors"
-            title="偏好设置"
+            className="relative btn-press p-1.5 rounded-lg hover:bg-white/80 dark:hover:bg-[#161E2E] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 transition-colors"
+            title={hasUpdate ? "偏好设置（有新版本可用）" : "偏好设置"}
           >
             <Settings className="w-3.5 h-3.5" />
+            {hasUpdate && (
+              <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-blue-500" />
+            )}
           </button>
           <button
             onClick={onCollapse}

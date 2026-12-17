@@ -1,21 +1,39 @@
 import React from "react";
-import { X, Settings, Sun, Moon, Monitor, RotateCcw } from "lucide-react";
+import {
+  X,
+  Settings,
+  Sun,
+  Moon,
+  Monitor,
+  RotateCcw,
+  RefreshCw,
+  Download,
+  CheckCircle2,
+  AlertCircle,
+} from "lucide-react";
 import {
   DEFAULT_SETTINGS,
   FONT_PRESETS,
   type AppSettings,
   type ThemeMode,
 } from "../hooks/useAppSettings";
+import type { AppUpdaterState } from "../hooks/useAppUpdater";
 import { CustomSelect } from "./CustomSelect";
 
 interface SettingsModalProps {
   settings: AppSettings;
+  updater: AppUpdaterState;
   onUpdate: (patch: Partial<AppSettings>) => void;
   onClose: () => void;
 }
 
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
+  updater,
   onUpdate,
   onClose,
 }) => {
@@ -152,6 +170,132 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               className="rounded border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-sky-600"
             />
           </label>
+
+          {/* Software Update */}
+          <div className="p-3 rounded-[10px] bg-[#F8FAFC] dark:bg-[#0F141E] border border-[#E2E8F0] dark:border-[#222C3E] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                  <span>软件更新</span>
+                  {updater.currentVersion && (
+                    <span className="px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-[#1B2436] font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                      v{updater.currentVersion}
+                    </span>
+                  )}
+                </div>
+                {updater.status === "up-to-date" && (
+                  <div className="flex items-center gap-1 text-[10px] text-emerald-600 dark:text-emerald-400 mt-0.5">
+                    <CheckCircle2 className="w-3 h-3" />
+                    <span>已是最新版本</span>
+                  </div>
+                )}
+                {updater.status === "available" && updater.availableVersion && (
+                  <div className="text-[10px] text-blue-600 dark:text-blue-400 font-medium mt-0.5">
+                    发现新版本 v{updater.availableVersion}
+                  </div>
+                )}
+                {updater.status === "error" && updater.error && (
+                  <div
+                    className="flex items-center gap-1 text-[10px] text-rose-600 dark:text-rose-400 mt-0.5 truncate"
+                    title={updater.error}
+                  >
+                    <AlertCircle className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{updater.error}</span>
+                  </div>
+                )}
+              </div>
+
+              {updater.status === "available" ? (
+                <button
+                  type="button"
+                  onClick={() => updater.installUpdate()}
+                  className="btn-press inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium shrink-0"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>更新并重启</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={
+                    updater.status === "checking" ||
+                    updater.status === "downloading" ||
+                    updater.status === "installing"
+                  }
+                  onClick={() => updater.checkForUpdates(false)}
+                  className="btn-press inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#161C29] hover:bg-slate-100 dark:hover:bg-[#1B2436] border border-[#CBD5E1] dark:border-[#253046] text-slate-700 dark:text-slate-200 disabled:opacity-50 shrink-0"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${
+                      updater.status === "checking" ? "animate-spin" : ""
+                    }`}
+                  />
+                  <span>
+                    {updater.status === "checking"
+                      ? "检查中..."
+                      : updater.status === "downloading"
+                      ? "下载中..."
+                      : updater.status === "installing"
+                      ? "正在安装..."
+                      : "检查更新"}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            {updater.status === "available" && updater.releaseNotes && (
+              <div className="max-h-20 overflow-y-auto px-2 py-1.5 rounded-md bg-white/80 dark:bg-[#131924] border border-slate-200/80 dark:border-[#222C3E] text-[11px] text-slate-600 dark:text-slate-300 whitespace-pre-wrap">
+                {updater.releaseNotes}
+              </div>
+            )}
+
+            {(updater.status === "downloading" ||
+              updater.status === "installing") && (
+              <div className="space-y-1">
+                <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-[#1B2436] overflow-hidden">
+                  <div
+                    className="h-full bg-blue-500 transition-all duration-150"
+                    style={{
+                      width:
+                        updater.status === "installing"
+                          ? "100%"
+                          : updater.totalBytes && updater.totalBytes > 0
+                          ? `${Math.min(
+                              100,
+                              Math.round(
+                                (updater.downloadedBytes / updater.totalBytes) *
+                                  100
+                              )
+                            )}%`
+                          : "35%",
+                    }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[10px] font-mono text-slate-500">
+                  <span>
+                    {updater.status === "installing"
+                      ? "正在应用更新并重启..."
+                      : updater.totalBytes
+                      ? `${formatMb(updater.downloadedBytes)} / ${formatMb(
+                          updater.totalBytes
+                        )}`
+                      : formatMb(updater.downloadedBytes)}
+                  </span>
+                  {updater.totalBytes && updater.totalBytes > 0 && (
+                    <span>
+                      {Math.min(
+                        100,
+                        Math.round(
+                          (updater.downloadedBytes / updater.totalBytes) * 100
+                        )
+                      )}
+                      %
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
 
           <div className="flex items-center justify-between pt-3 border-t border-slate-200 dark:border-slate-800">
             <button

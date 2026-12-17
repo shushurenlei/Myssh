@@ -58,6 +58,7 @@ import { DockLayout } from "./components/DockLayout";
 import { BroadcastBar } from "./components/BroadcastBar";
 import { PublicKeysModal } from "./components/PublicKeysModal";
 import { AiPanel } from "./components/AiPanel";
+import { useAppUpdater } from "./hooks/useAppUpdater";
 
 interface PtyOutputPayload {
   sessionId: string;
@@ -241,6 +242,7 @@ const ResizableRightDrawer: React.FC<{
 
 export function App() {
   const { settings, effectiveDark, updateSettings } = useAppSettings();
+  const updater = useAppUpdater();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [publicKeysOpen, setPublicKeysOpen] = useState(false);
@@ -1067,6 +1069,7 @@ export function App() {
           onOpenSettings={() => setSettingsOpen(true)}
           onCollapse={() => updateSettings({ sidebarCollapsed: true })}
           refreshing={refreshing}
+          hasUpdate={updater.status === "available"}
         />
       ) : (
         /* Slim collapsed sidebar rail */
@@ -1102,10 +1105,17 @@ export function App() {
           <div className="flex-1" />
           <button
             onClick={() => setSettingsOpen(true)}
-            className="btn-press p-1.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-[#1B2436] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
-            title="偏好设置"
+            className="relative btn-press p-1.5 rounded-lg hover:bg-slate-200/70 dark:hover:bg-[#1B2436] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+            title={
+              updater.status === "available"
+                ? "偏好设置（有新版本可用）"
+                : "偏好设置"
+            }
           >
             <Settings className="w-4 h-4" />
+            {updater.status === "available" && (
+              <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-blue-500" />
+            )}
           </button>
         </div>
       )}
@@ -1435,6 +1445,7 @@ export function App() {
       {settingsOpen && (
         <SettingsModal
           settings={settings}
+          updater={updater}
           onUpdate={updateSettings}
           onClose={() => setSettingsOpen(false)}
         />

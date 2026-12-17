@@ -100,6 +100,17 @@ npx tauri build --bundles app
 
 构建产物位于 `src-tauri/target/release/bundle/macos/MySSH.app`，可复制到 `/Applications/` 使用。
 
+### GitHub Actions 自动编译与在线更新
+
+项目已配置 `.github/workflows/release.yml` 与 Tauri v2 Updater：
+1. 在 GitHub 仓库 `Settings → Secrets and variables → Actions` 中配置 `TAURI_SIGNING_PRIVATE_KEY`（对应 `tauri.conf.json` 中公钥的私钥内容）。
+2. 更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 中的版本号并提交。
+3. 推送版本标签即可自动编译 macOS 安装包并发布 Release（含 `latest.json` 与签名文件）：
+   ```bash
+   git tag v0.1.1 && git push origin v0.1.1
+   ```
+4. 客户端启动后会自动静默检查更新，也可在「偏好设置 → 软件更新」中手动检查并一键更新重启。
+
 ## 本地配置文件位置
 
 MySSH 不会在项目目录内保存任何服务器凭据或 API Key，所有用户数据均保存在本机：

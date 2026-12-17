@@ -30,9 +30,18 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/icon.icns",
       "icons/icon.png"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYzNzQ3ODcwRTY1Mjg0QzUKUldURmhGTG1jSGgwWTdzRWYwZjhoMEN3VDRRY0pkcjJUNE1rYkpHcU9HVE5JaVFQQS9LK2NXRUsK",
+      "endpoints": [
+        "https://github.com/shushurenlei/Myssh/releases/latest/download/latest.json"
+      ]
+    }
   }
 }
