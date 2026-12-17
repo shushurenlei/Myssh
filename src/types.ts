@@ -1,0 +1,172 @@
+export type EncodingPreference = "auto" | "utf8" | "gbk";
+export type EffectiveEncoding = "utf8" | "gbk";
+
+export interface SshHostConfig {
+  host: string;
+  aliases: string[];
+  hostName: string;
+  user: string;
+  port: number;
+  identityFile?: string | null;
+  proxyJump?: string | null;
+  fromSshConfig: boolean;
+  displayName?: string | null;
+  group: string;
+  notes: string;
+  encoding: EncodingPreference;
+  favorite: boolean;
+  lastConnected?: string | null;
+}
+
+export interface HostMetadata {
+  displayName?: string | null;
+  group?: string | null;
+  notes?: string | null;
+  encoding?: EncodingPreference | null;
+  favorite?: boolean | null;
+  lastConnected?: string | null;
+  user?: string | null;
+  identityFile?: string | null;
+}
+
+export interface CustomHostEntry {
+  host: string;
+  hostName: string;
+  user: string;
+  port: number;
+  identityFile?: string | null;
+  proxyJump?: string | null;
+}
+
+export interface CommandSnippet {
+  id: string;
+  title: string;
+  category: string;
+  command: string;
+  description: string;
+}
+
+export interface SshPublicKeyInfo {
+  name: string;
+  path: string;
+  keyType: string;
+  publicKey: string;
+}
+
+export interface RemoteFileEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  isSymlink: boolean;
+  size: number;
+  permissions: string;
+  modified: string;
+}
+
+export interface RemoteFileContent {
+  path: string;
+  content: string;
+  encoding: string;
+  size: number;
+}
+
+export interface TerminalTab {
+  id: string; // frontend tab id
+  sessionId: string | null; // backend PTY session id
+  host: SshHostConfig;
+  isLocal?: boolean;
+  status: "connecting" | "connected" | "closed" | "error";
+  errorMsg?: string;
+  encodingMode: EncodingPreference;
+  effectiveEncoding: EffectiveEncoding;
+  detectionSource?: "locale" | "stream" | "manual";
+  showSftp: boolean;
+  showSnippets: boolean;
+  cwd?: string;
+}
+
+export interface SftpTarget {
+  host: string;
+  hostName?: string | null;
+  user?: string | null;
+  port?: number | null;
+  identityFile?: string | null;
+  proxyJump?: string | null;
+  fromSshConfig: boolean;
+}
+
+export type ModelTier = "internal" | "public";
+
+export interface AiConfig {
+  baseUrl: string;
+  apiKey: string;
+  selectedModel: string;
+  modelTiers: Record<string, ModelTier>;
+  modelContextWindows?: Record<string, number>;
+  savedModels?: string[];
+  customKeywords: string[];
+}
+
+export interface RedactionResult {
+  redactedText: string;
+  totalRedactions: number;
+  secretCount: number;
+  piiCount: number;
+  ipCount: number;
+  customCount: number;
+  reverseMap: Record<string, string>;
+}
+
+export interface AiToolFunction {
+  name: string;
+  arguments: string;
+}
+
+export interface AiToolCall {
+  id: string;
+  type: string;
+  function: AiToolFunction;
+}
+
+export interface AiChatMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content?: string | null;
+  tool_calls?: AiToolCall[];
+  tool_call_id?: string;
+}
+
+export interface AiStreamStats {
+  tokens: number;
+  tokPerSec: number;
+  ttftMs: number;
+  elapsedSecs: number;
+  exact: boolean;
+  promptTokens?: number | null;
+  totalTokens?: number | null;
+}
+
+export interface AiStreamEvent {
+  requestId: string;
+  delta: string;
+  done: boolean;
+  error?: string | null;
+  stats?: AiStreamStats | null;
+  toolCalls?: AiToolCall[] | null;
+}
+
+export interface ProbePreview {
+  toolName: string;
+  label: string;
+  command: string;
+  blockedReason?: string | null;
+}
+
+export interface ProbeExecutionResult {
+  command: string;
+  redaction: RedactionResult;
+}
+
+export interface TerminalReaderHandle {
+  getSelection: () => string;
+  getRecentLines: (maxLines: number) => string;
+}
