@@ -14,8 +14,12 @@ import {
   KeyRound,
   Sun,
   Moon,
+  ArrowUpCircle,
+  Check,
+  AlertCircle,
 } from "lucide-react";
 import type { SshHostConfig } from "../types";
+import type { AppUpdaterState } from "../hooks/useAppUpdater";
 
 interface SidebarProps {
   hosts: SshHostConfig[];
@@ -34,7 +38,7 @@ interface SidebarProps {
   onOpenSettings: () => void;
   onCollapse: () => void;
   refreshing: boolean;
-  hasUpdate?: boolean;
+  updater: AppUpdaterState;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -54,8 +58,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenSettings,
   onCollapse,
   refreshing,
-  hasUpdate = false,
+  updater,
 }) => {
+  const hasUpdate = updater.status === "available";
   const [search, setSearch] = useState("");
   const [expandedGroups, setExpandedGroups] = useState<
     Record<string, boolean>
@@ -376,6 +381,83 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="py-10 px-4 text-center text-xs text-slate-500">
             无匹配主机
           </div>
+        )}
+      </div>
+
+      {/* Slim version & update footer */}
+      <div className="mt-1.5 pt-2 px-1.5 border-t border-slate-200/70 dark:border-[#1E2738] flex items-center justify-between gap-2 text-[11px]">
+        <span className="font-mono text-[10px] text-slate-400 dark:text-slate-500">
+          v{updater.currentVersion || "0.1.0"}
+        </span>
+
+        {updater.status === "available" && updater.availableVersion ? (
+          <button
+            type="button"
+            onClick={() => updater.installUpdate()}
+            title={
+              updater.releaseNotes
+                ? `点击立即更新到 v${updater.availableVersion}\n\n${updater.releaseNotes}`
+                : `点击立即更新到 v${updater.availableVersion} 并重启`
+            }
+            className="btn-press inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-medium text-[10px] shadow-sm transition-colors"
+          >
+            <ArrowUpCircle className="w-3 h-3" />
+            <span>更新 v{updater.availableVersion}</span>
+          </button>
+        ) : updater.status === "downloading" ||
+          updater.status === "installing" ? (
+          <span className="inline-flex items-center gap-1 text-[10px] font-mono text-blue-600 dark:text-blue-400">
+            <RefreshCw className="w-3 h-3 animate-spin" />
+            <span>
+              {updater.status === "installing"
+                ? "安装中..."
+                : updater.totalBytes && updater.totalBytes > 0
+                ? `下载 ${Math.min(
+                    100,
+                    Math.round(
+                      (updater.downloadedBytes / updater.totalBytes) * 100
+                    )
+                  )}%`
+                : "下载中..."}
+            </span>
+          </span>
+        ) : (
+          <button
+            type="button"
+            disabled={updater.status === "checking"}
+            onClick={() => updater.checkForUpdates(false)}
+            title={
+              updater.status === "error" && updater.error
+                ? `检查更新失败: ${updater.error}（点击重试）`
+                : "检查 GitHub 最新版本"
+            }
+            className={`btn-press inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] transition-colors disabled:opacity-60 ${
+              updater.status === "up-to-date"
+                ? "text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/10"
+                : updater.status === "error"
+                ? "text-rose-500 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10"
+                : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-white/80 dark:hover:bg-[#161E2E]"
+            }`}
+          >
+            {updater.status === "checking" ? (
+              <RefreshCw className="w-3 h-3 animate-spin" />
+            ) : updater.status === "up-to-date" ? (
+              <Check className="w-3 h-3" />
+            ) : updater.status === "error" ? (
+              <AlertCircle className="w-3 h-3" />
+            ) : (
+              <RefreshCw className="w-3 h-3" />
+            )}
+            <span>
+              {updater.status === "checking"
+                ? "检查中..."
+                : updater.status === "up-to-date"
+                ? "已是最新"
+                : updater.status === "error"
+                ? "检查失败"
+                : "检查更新"}
+            </span>
+          </button>
         )}
       </div>
     </aside>

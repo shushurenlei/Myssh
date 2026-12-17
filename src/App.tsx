@@ -1069,7 +1069,7 @@ export function App() {
           onOpenSettings={() => setSettingsOpen(true)}
           onCollapse={() => updateSettings({ sidebarCollapsed: true })}
           refreshing={refreshing}
-          hasUpdate={updater.status === "available"}
+          updater={updater}
         />
       ) : (
         /* Slim collapsed sidebar rail */
