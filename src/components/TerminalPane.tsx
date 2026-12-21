@@ -116,6 +116,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   const isDarkRef = useRef<boolean>(isDark);
   const isVisibleRef = useRef<boolean>(isVisible);
   const hiddenBufferRef = useRef<string[]>([]);
+  const hiddenBufferBytesRef = useRef<number>(0);
   const hiddenFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastKeyTimeRef = useRef<number | null>(null);
   const onTerminalInputRef = useRef(onTerminalInput);
@@ -279,6 +280,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         hiddenFlushTimerRef.current = null;
       }
       hiddenBufferRef.current = [];
+      hiddenBufferBytesRef.current = 0;
       lastKeyTimeRef.current = null;
       clearLatency(tabId);
       window.removeEventListener("myssh-terminal-attached", onTerminalAttached);
@@ -324,6 +326,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       if (hiddenBufferRef.current.length > 0) {
         const chunk = hiddenBufferRef.current.join("");
         hiddenBufferRef.current = [];
+        hiddenBufferBytesRef.current = 0;
         try {
           term.write(chunk);
         } catch {
@@ -458,18 +461,34 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   }, [tabId, registerReader]);
 
   // Register O(1) writer callback with the single central pty-output dispatcher in App.
-  // Visible terminals write immediately; hidden tabs coalesce into 250ms batches to save CPU.
+  // Visible terminals write immediately; hidden tabs coalesce into 250ms batches (capped at 256 KB)
+  // to save CPU and prevent background log bursts from spiking WebKit JS heap memory.
   useEffect(() => {
     if (!sessionId) return;
+    const MAX_HIDDEN_BUFFER_BYTES = 256 * 1024;
     return registerWriter(sessionId, (data, rttMs) => {
       if (!isVisibleRef.current) {
-        hiddenBufferRef.current.push(data);
+        if (data.length >= MAX_HIDDEN_BUFFER_BYTES) {
+          hiddenBufferRef.current = [data.slice(-MAX_HIDDEN_BUFFER_BYTES)];
+          hiddenBufferBytesRef.current = MAX_HIDDEN_BUFFER_BYTES;
+        } else {
+          hiddenBufferRef.current.push(data);
+          hiddenBufferBytesRef.current += data.length;
+          while (
+            hiddenBufferBytesRef.current > MAX_HIDDEN_BUFFER_BYTES &&
+            hiddenBufferRef.current.length > 1
+          ) {
+            const dropped = hiddenBufferRef.current.shift();
+            if (dropped) hiddenBufferBytesRef.current -= dropped.length;
+          }
+        }
         if (!hiddenFlushTimerRef.current) {
           hiddenFlushTimerRef.current = setTimeout(() => {
             hiddenFlushTimerRef.current = null;
             if (hiddenBufferRef.current.length === 0) return;
             const chunk = hiddenBufferRef.current.join("");
             hiddenBufferRef.current = [];
+            hiddenBufferBytesRef.current = 0;
             try {
               termRef.current?.write(chunk);
             } catch {

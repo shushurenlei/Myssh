@@ -301,15 +301,42 @@ export function App() {
   const termWritersRef = useRef<
     Map<string, (data: string, rttMs?: number) => void>
   >(new Map());
-  const pendingOutputRef = useRef<Map<string, string[]>>(new Map());
+  const pendingOutputRef = useRef<
+    Map<
+      string,
+      {
+        chunks: string[];
+        bytes: number;
+        timer: ReturnType<typeof setTimeout>;
+      }
+    >
+  >(new Map());
+  const closedSessionsRef = useRef<Set<string>>(new Set());
+
+  const markSessionClosed = useCallback((sessionId: string) => {
+    const entry = pendingOutputRef.current.get(sessionId);
+    if (entry) {
+      clearTimeout(entry.timer);
+      pendingOutputRef.current.delete(sessionId);
+    }
+    const closed = closedSessionsRef.current;
+    closed.add(sessionId);
+    if (closed.size > 200) {
+      const oldest = closed.values().next().value;
+      if (oldest) closed.delete(oldest);
+    }
+  }, []);
 
   const registerTerminalWriter = useCallback(
     (sessionId: string, writer: (data: string, rttMs?: number) => void) => {
       termWritersRef.current.set(sessionId, writer);
-      const buffered = pendingOutputRef.current.get(sessionId);
-      if (buffered && buffered.length > 0) {
-        writer(buffered.join(""));
+      const entry = pendingOutputRef.current.get(sessionId);
+      if (entry) {
+        clearTimeout(entry.timer);
         pendingOutputRef.current.delete(sessionId);
+        if (entry.chunks.length > 0) {
+          writer(entry.chunks.join(""));
+        }
       }
       return () => {
         if (termWritersRef.current.get(sessionId) === writer) {
@@ -442,16 +469,33 @@ export function App() {
     let unlistenExit: (() => void) | null = null;
     let unlistenCwd: (() => void) | null = null;
 
+    const MAX_PENDING_BYTES = 64 * 1024;
+    const PENDING_TTL_MS = 15_000;
+
     listen<PtyOutputPayload>("pty-output", (event) => {
       const { sessionId, data, rttMs } = event.payload;
       const writer = termWritersRef.current.get(sessionId);
       if (writer) {
         writer(data, rttMs);
-      } else {
-        const buf = pendingOutputRef.current.get(sessionId) ?? [];
-        if (buf.length < 200) {
-          buf.push(data);
-          pendingOutputRef.current.set(sessionId, buf);
+      } else if (!closedSessionsRef.current.has(sessionId)) {
+        let entry = pendingOutputRef.current.get(sessionId);
+        if (!entry) {
+          const timer = setTimeout(() => {
+            pendingOutputRef.current.delete(sessionId);
+          }, PENDING_TTL_MS);
+          entry = { chunks: [], bytes: 0, timer };
+          pendingOutputRef.current.set(sessionId, entry);
+        }
+        if (data.length >= MAX_PENDING_BYTES) {
+          entry.chunks = [data.slice(-MAX_PENDING_BYTES)];
+          entry.bytes = MAX_PENDING_BYTES;
+        } else {
+          entry.chunks.push(data);
+          entry.bytes += data.length;
+          while (entry.bytes > MAX_PENDING_BYTES && entry.chunks.length > 1) {
+            const dropped = entry.chunks.shift();
+            if (dropped) entry.bytes -= dropped.length;
+          }
         }
       }
     }).then((fn) => {
@@ -478,6 +522,7 @@ export function App() {
 
     listen<PtyExitPayload>("pty-exit", (event) => {
       const { sessionId } = event.payload;
+      markSessionClosed(sessionId);
       const exitedTab = tabsRef.current.find((t) => t.sessionId === sessionId);
       if (!exitedTab) return;
 
@@ -519,6 +564,10 @@ export function App() {
       if (unlistenEnc) unlistenEnc();
       if (unlistenExit) unlistenExit();
       if (unlistenCwd) unlistenCwd();
+      for (const entry of pendingOutputRef.current.values()) {
+        clearTimeout(entry.timer);
+      }
+      pendingOutputRef.current.clear();
     };
   }, []);
 
@@ -680,6 +729,7 @@ export function App() {
     if (!target) return;
 
     if (target.sessionId) {
+      markSessionClosed(target.sessionId);
       api.closeTerminalSession(target.sessionId).catch(() => {});
     }
 
@@ -743,6 +793,7 @@ export function App() {
       if (item.kind === "terminal") {
         const target = tabs.find((t) => t.id === item.tabId);
         if (target?.sessionId) {
+          markSessionClosed(target.sessionId);
           api.closeTerminalSession(target.sessionId).catch(() => {});
         }
         setTabs((prev) => prev.filter((t) => t.id !== item.tabId));
