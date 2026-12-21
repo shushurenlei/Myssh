@@ -12,18 +12,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PtyOutputEvent {
-    pub session_id: String,
-    pub data: String,
-    /// Keystroke-written-to-PTY -> first echo bytes read back (network + remote shell), in ms.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rtt_ms: Option<f64>,
-}
 
 /// Shared marker: when the latest keystroke was written to the PTY (cleared when echo arrives).
 pub type InputMark = Arc<Mutex<Option<Instant>>>;
@@ -91,6 +82,7 @@ fn spawn_pty_pump(
     input_mark: InputMark,
     app: AppHandle,
     session_id: String,
+    on_output: Channel<InvokeResponseBody>,
 ) {
     // Bounded channel provides natural kernel/SSH backpressure so a single noisy
     // `tail -f` tab can never flood WKWebView or starve other terminals.
@@ -183,14 +175,17 @@ fn spawn_pty_pump(
                         },
                     );
                 }
-                let _ = app.emit(
-                    "pty-output",
-                    PtyOutputEvent {
-                        session_id: session_id.clone(),
-                        data: text,
-                        rtt_ms: batch_rtt,
-                    },
-                );
+                // Send raw binary frame over Tauri Channel (zero JSON escaping/parsing overhead):
+                // [4-byte LE u32: rtt_ms * 10, or u32::MAX if none][UTF-8 bytes]
+                let rtt_header: u32 = match batch_rtt {
+                    Some(ms) if ms >= 0.0 => (ms * 10.0).round() as u32,
+                    _ => u32::MAX,
+                };
+                let text_bytes = text.as_bytes();
+                let mut frame = Vec::with_capacity(4 + text_bytes.len());
+                frame.extend_from_slice(&rtt_header.to_le_bytes());
+                frame.extend_from_slice(text_bytes);
+                let _ = on_output.send(InvokeResponseBody::Raw(frame));
             }
 
             if let Some(eff) = changed {
@@ -248,6 +243,7 @@ impl PtyManager {
         cols: u16,
         rows: u16,
         is_dark: bool,
+        on_output: Channel<InvokeResponseBody>,
     ) -> Result<String, String> {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -343,7 +339,7 @@ impl PtyManager {
         let session_id = Uuid::new_v4().to_string();
         mark_host_connected(&host);
 
-        // Background pump: read PTY output, coalesce bursts, decode adaptively, emit to frontend
+        // Background pump: read PTY output, coalesce bursts, decode adaptively, stream binary frames
         spawn_pty_pump(
             reader,
             Arc::clone(&decoder),
@@ -351,6 +347,7 @@ impl PtyManager {
             Arc::clone(&input_mark),
             app.clone(),
             session_id.clone(),
+            on_output,
         );
 
         // Background locale probe when in Auto mode: non-intrusively queries `locale charmap`
@@ -455,6 +452,7 @@ impl PtyManager {
         cols: u16,
         rows: u16,
         is_dark: bool,
+        on_output: Channel<InvokeResponseBody>,
     ) -> Result<String, String> {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -505,6 +503,7 @@ impl PtyManager {
             Arc::clone(&input_mark),
             app,
             session_id.clone(),
+            on_output,
         );
 
         let session = Arc::new(PtySession {

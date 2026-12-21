@@ -162,4 +162,5 @@ export interface ProbeExecutionResult {
 export interface TerminalReaderHandle {
   getSelection: () => string;
   getRecentLines: (maxLines: number) => string;
+  clearBuffer: () => void;
 }

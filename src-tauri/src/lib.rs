@@ -18,6 +18,7 @@ use ssh_config::{
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 
 struct AppState {
@@ -78,6 +79,7 @@ async fn open_terminal_session(
     cols: u16,
     rows: u16,
     is_dark: Option<bool>,
+    on_output: Channel<InvokeResponseBody>,
 ) -> Result<String, String> {
     let pty = Arc::clone(&state.pty);
     tauri::async_runtime::spawn_blocking(move || {
@@ -94,6 +96,7 @@ async fn open_terminal_session(
             cols,
             rows,
             is_dark.unwrap_or(false),
+            on_output,
         )
     })
     .await
@@ -107,10 +110,11 @@ async fn open_local_terminal_session(
     cols: u16,
     rows: u16,
     is_dark: Option<bool>,
+    on_output: Channel<InvokeResponseBody>,
 ) -> Result<String, String> {
     let pty = Arc::clone(&state.pty);
     tauri::async_runtime::spawn_blocking(move || {
-        pty.open_local_session(app, cols, rows, is_dark.unwrap_or(false))
+        pty.open_local_session(app, cols, rows, is_dark.unwrap_or(false), on_output)
     })
     .await
     .map_err(|e| format!("Task join error: {}", e))?

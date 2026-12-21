@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AiChatMessage,
   AiConfig,
@@ -48,10 +48,15 @@ export const api = {
     cols: number;
     rows: number;
     isDark: boolean;
+    onOutput: Channel<ArrayBuffer>;
   }) => invoke<string>("open_terminal_session", params),
 
-  openLocalTerminalSession: (cols: number, rows: number, isDark: boolean) =>
-    invoke<string>("open_local_terminal_session", { cols, rows, isDark }),
+  openLocalTerminalSession: (
+    cols: number,
+    rows: number,
+    isDark: boolean,
+    onOutput: Channel<ArrayBuffer>
+  ) => invoke<string>("open_local_terminal_session", { cols, rows, isDark, onOutput }),
 
   writeTerminalInput: (sessionId: string, data: string) =>
     invoke<void>("write_terminal_input", { sessionId, data }),

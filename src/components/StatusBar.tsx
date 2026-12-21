@@ -10,6 +10,7 @@ import {
   Sparkles,
   Check,
   Bookmark,
+  Eraser,
 } from "lucide-react";
 import { useLatency } from "../latencyStore";
 import type {
@@ -28,6 +29,7 @@ interface StatusBarProps {
   onChangeEncoding: (tabId: string, mode: EncodingPreference) => void;
   onSaveHostEncoding: (host: string, mode: EncodingPreference) => void;
   onToggleSearch: () => void;
+  onClearBuffer: () => void;
   onToggleBroadcast: () => void;
   onToggleSftp: (tabId: string) => void;
   onToggleSnippets: (tabId: string) => void;
@@ -44,6 +46,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   onChangeEncoding,
   onSaveHostEncoding,
   onToggleSearch,
+  onClearBuffer,
   onToggleBroadcast,
   onToggleSftp,
   onToggleSnippets,
@@ -264,6 +267,15 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             A+
           </button>
         </div>
+
+        {/* Clear scrollback buffer */}
+        <button
+          onClick={onClearBuffer}
+          className="btn-press p-1 rounded hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 shrink-0 transition-colors"
+          title="清空终端历史缓冲（释放内存）"
+        >
+          <Eraser className="w-3.5 h-3.5" />
+        </button>
 
         {/* Search */}
         <button

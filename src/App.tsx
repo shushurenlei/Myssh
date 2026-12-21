@@ -7,6 +7,7 @@ import React, {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { Channel } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   Terminal as TerminalIcon,
@@ -60,12 +61,6 @@ import { BroadcastBar } from "./components/BroadcastBar";
 import { PublicKeysModal } from "./components/PublicKeysModal";
 import { AiPanel } from "./components/AiPanel";
 import { useAppUpdater } from "./hooks/useAppUpdater";
-
-interface PtyOutputPayload {
-  sessionId: string;
-  data: string;
-  rttMs?: number;
-}
 
 interface PtyEncodingPayload {
   sessionId: string;
@@ -297,50 +292,111 @@ export function App() {
     return el;
   }, []);
 
-  // Single O(1) central pty-output router (avoids N redundant Tauri listeners)
+  // Single O(1) per-tab binary Channel router (zero JSON escaping/parsing overhead)
   const termWritersRef = useRef<
-    Map<string, (data: string, rttMs?: number) => void>
+    Map<string, (data: Uint8Array, rttMs?: number) => void>
   >(new Map());
   const pendingOutputRef = useRef<
     Map<
       string,
       {
-        chunks: string[];
+        chunks: Uint8Array[];
         bytes: number;
         timer: ReturnType<typeof setTimeout>;
       }
     >
   >(new Map());
-  const closedSessionsRef = useRef<Set<string>>(new Set());
+  const tabChannelsRef = useRef<Map<string, Channel<ArrayBuffer>>>(new Map());
 
-  const markSessionClosed = useCallback((sessionId: string) => {
-    const entry = pendingOutputRef.current.get(sessionId);
+  const clearTabOutputChannel = useCallback((tabId: string) => {
+    const ch = tabChannelsRef.current.get(tabId);
+    if (ch) {
+      ch.onmessage = () => {};
+      tabChannelsRef.current.delete(tabId);
+    }
+    const entry = pendingOutputRef.current.get(tabId);
     if (entry) {
       clearTimeout(entry.timer);
-      pendingOutputRef.current.delete(sessionId);
-    }
-    const closed = closedSessionsRef.current;
-    closed.add(sessionId);
-    if (closed.size > 200) {
-      const oldest = closed.values().next().value;
-      if (oldest) closed.delete(oldest);
+      pendingOutputRef.current.delete(tabId);
     }
   }, []);
 
+  const createTabOutputChannel = useCallback(
+    (tabId: string): Channel<ArrayBuffer> => {
+      clearTabOutputChannel(tabId);
+      const MAX_PENDING_BYTES = 64 * 1024;
+      const PENDING_TTL_MS = 15_000;
+      const ch = new Channel<ArrayBuffer>();
+      ch.onmessage = (raw) => {
+        const bytes =
+          raw instanceof Uint8Array
+            ? raw
+            : raw instanceof ArrayBuffer
+            ? new Uint8Array(raw)
+            : new Uint8Array(raw as unknown as number[]);
+        if (bytes.byteLength <= 4) return;
+        const view = new DataView(bytes.buffer, bytes.byteOffset, 4);
+        const rttRaw = view.getUint32(0, true);
+        const rttMs = rttRaw === 0xffffffff ? undefined : rttRaw / 10;
+        const payload = bytes.subarray(4);
+
+        const writer = termWritersRef.current.get(tabId);
+        if (writer) {
+          writer(payload, rttMs);
+          return;
+        }
+        let entry = pendingOutputRef.current.get(tabId);
+        if (!entry) {
+          const timer = setTimeout(() => {
+            pendingOutputRef.current.delete(tabId);
+          }, PENDING_TTL_MS);
+          entry = { chunks: [], bytes: 0, timer };
+          pendingOutputRef.current.set(tabId, entry);
+        }
+        if (payload.byteLength >= MAX_PENDING_BYTES) {
+          entry.chunks = [
+            payload.subarray(payload.byteLength - MAX_PENDING_BYTES),
+          ];
+          entry.bytes = MAX_PENDING_BYTES;
+        } else {
+          entry.chunks.push(payload);
+          entry.bytes += payload.byteLength;
+          while (entry.bytes > MAX_PENDING_BYTES && entry.chunks.length > 1) {
+            const dropped = entry.chunks.shift();
+            if (dropped) entry.bytes -= dropped.byteLength;
+          }
+        }
+      };
+      tabChannelsRef.current.set(tabId, ch);
+      return ch;
+    },
+    [clearTabOutputChannel]
+  );
+
   const registerTerminalWriter = useCallback(
-    (sessionId: string, writer: (data: string, rttMs?: number) => void) => {
-      termWritersRef.current.set(sessionId, writer);
-      const entry = pendingOutputRef.current.get(sessionId);
+    (tabId: string, writer: (data: Uint8Array, rttMs?: number) => void) => {
+      termWritersRef.current.set(tabId, writer);
+      const entry = pendingOutputRef.current.get(tabId);
       if (entry) {
         clearTimeout(entry.timer);
-        pendingOutputRef.current.delete(sessionId);
+        pendingOutputRef.current.delete(tabId);
         if (entry.chunks.length > 0) {
-          writer(entry.chunks.join(""));
+          if (entry.chunks.length === 1) {
+            writer(entry.chunks[0]);
+          } else {
+            const merged = new Uint8Array(entry.bytes);
+            let offset = 0;
+            for (const c of entry.chunks) {
+              merged.set(c, offset);
+              offset += c.byteLength;
+            }
+            writer(merged);
+          }
         }
       }
       return () => {
-        if (termWritersRef.current.get(sessionId) === writer) {
-          termWritersRef.current.delete(sessionId);
+        if (termWritersRef.current.get(tabId) === writer) {
+          termWritersRef.current.delete(tabId);
         }
       };
     },
@@ -464,43 +520,9 @@ export function App() {
 
   // Listen to backend PTY output (single central router), encoding, exit, and CWD events
   useEffect(() => {
-    let unlistenOut: (() => void) | null = null;
     let unlistenEnc: (() => void) | null = null;
     let unlistenExit: (() => void) | null = null;
     let unlistenCwd: (() => void) | null = null;
-
-    const MAX_PENDING_BYTES = 64 * 1024;
-    const PENDING_TTL_MS = 15_000;
-
-    listen<PtyOutputPayload>("pty-output", (event) => {
-      const { sessionId, data, rttMs } = event.payload;
-      const writer = termWritersRef.current.get(sessionId);
-      if (writer) {
-        writer(data, rttMs);
-      } else if (!closedSessionsRef.current.has(sessionId)) {
-        let entry = pendingOutputRef.current.get(sessionId);
-        if (!entry) {
-          const timer = setTimeout(() => {
-            pendingOutputRef.current.delete(sessionId);
-          }, PENDING_TTL_MS);
-          entry = { chunks: [], bytes: 0, timer };
-          pendingOutputRef.current.set(sessionId, entry);
-        }
-        if (data.length >= MAX_PENDING_BYTES) {
-          entry.chunks = [data.slice(-MAX_PENDING_BYTES)];
-          entry.bytes = MAX_PENDING_BYTES;
-        } else {
-          entry.chunks.push(data);
-          entry.bytes += data.length;
-          while (entry.bytes > MAX_PENDING_BYTES && entry.chunks.length > 1) {
-            const dropped = entry.chunks.shift();
-            if (dropped) entry.bytes -= dropped.length;
-          }
-        }
-      }
-    }).then((fn) => {
-      unlistenOut = fn;
-    });
 
     listen<PtyEncodingPayload>("pty-encoding-detected", (event) => {
       const { sessionId, mode, effective, source } = event.payload;
@@ -522,11 +544,11 @@ export function App() {
 
     listen<PtyExitPayload>("pty-exit", (event) => {
       const { sessionId } = event.payload;
-      markSessionClosed(sessionId);
       const exitedTab = tabsRef.current.find((t) => t.sessionId === sessionId);
       if (!exitedTab) return;
 
       const tid = exitedTab.id;
+      clearTabOutputChannel(tid);
       setTabs((prev) => prev.filter((t) => t.id !== tid));
       setBroadcastSelectedIds((prev) => {
         if (!prev.has(tid)) return prev;
@@ -560,7 +582,6 @@ export function App() {
     });
 
     return () => {
-      if (unlistenOut) unlistenOut();
       if (unlistenEnc) unlistenEnc();
       if (unlistenExit) unlistenExit();
       if (unlistenCwd) unlistenCwd();
@@ -568,6 +589,10 @@ export function App() {
         clearTimeout(entry.timer);
       }
       pendingOutputRef.current.clear();
+      for (const ch of tabChannelsRef.current.values()) {
+        ch.onmessage = () => {};
+      }
+      tabChannelsRef.current.clear();
     };
   }, []);
 
@@ -599,10 +624,12 @@ export function App() {
       });
 
       try {
+        const onOutput = createTabOutputChannel(tabId);
         const sessionId = await api.openLocalTerminalSession(
           120,
           34,
-          effectiveDark
+          effectiveDark,
+          onOutput
         );
         setTabs((prev) =>
           prev.map((t) =>
@@ -678,6 +705,7 @@ export function App() {
       });
 
       try {
+        const onOutput = createTabOutputChannel(tabId);
         const sessionId = await api.openTerminalSession({
           host: host.host,
           hostName: host.hostName,
@@ -690,6 +718,7 @@ export function App() {
           cols: 120,
           rows: 34,
           isDark: effectiveDark,
+          onOutput,
         });
 
         setTabs((prev) =>
@@ -729,9 +758,9 @@ export function App() {
     if (!target) return;
 
     if (target.sessionId) {
-      markSessionClosed(target.sessionId);
       api.closeTerminalSession(target.sessionId).catch(() => {});
     }
+    clearTabOutputChannel(tabId);
 
     setTabs((prev) =>
       prev.map((t) =>
@@ -743,8 +772,9 @@ export function App() {
 
     const isDarkNow = effectiveDarkRef.current;
     try {
+      const onOutput = createTabOutputChannel(tabId);
       const sessionId = target.isLocal
-        ? await api.openLocalTerminalSession(120, 34, isDarkNow)
+        ? await api.openLocalTerminalSession(120, 34, isDarkNow, onOutput)
         : await api.openTerminalSession({
             host: target.host.host,
             hostName: target.host.hostName,
@@ -757,6 +787,7 @@ export function App() {
             cols: 120,
             rows: 34,
             isDark: isDarkNow,
+            onOutput,
           });
 
       setTabs((prev) =>
@@ -791,9 +822,9 @@ export function App() {
       });
 
       if (item.kind === "terminal") {
+        clearTabOutputChannel(item.tabId);
         const target = tabs.find((t) => t.id === item.tabId);
         if (target?.sessionId) {
-          markSessionClosed(target.sessionId);
           api.closeTerminalSession(target.sessionId).catch(() => {});
         }
         setTabs((prev) => prev.filter((t) => t.id !== item.tabId));
@@ -1369,6 +1400,10 @@ export function App() {
                     showToast(`已将 ${mode.toUpperCase()} 设为该服务器默认编码`);
                   }}
                   onToggleSearch={() => setSearchToggleTick((t) => t + 1)}
+                  onClearBuffer={() => {
+                    termReadersRef.current.get(statusBarTab.id)?.clearBuffer();
+                    showToast("已清空当前终端滚动缓冲");
+                  }}
                   onToggleBroadcast={handleToggleBroadcast}
                   onToggleSftp={handleToggleSftp}
                   onToggleSnippets={handleToggleSnippets}
@@ -1468,6 +1503,7 @@ export function App() {
             isDark={effectiveDark}
             fontSize={settings.fontSize}
             fontFamily={settings.fontFamily}
+            scrollback={settings.scrollback}
             searchToggleTick={searchToggleTick}
             focusTick={focusTerminalTick}
             registerWriter={registerTerminalWriter}

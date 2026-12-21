@@ -3,7 +3,6 @@ import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SearchAddon } from "@xterm/addon-search";
-import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
 import {
   Search,
@@ -15,6 +14,17 @@ import {
 import { api } from "../api";
 import { clearLatency, recordLatency } from "../latencyStore";
 import type { TerminalReaderHandle, TerminalTab } from "../types";
+
+function concatUint8Arrays(chunks: Uint8Array[], totalBytes: number): Uint8Array {
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
 
 const LIGHT_TERM_THEME: ITheme = {
   background: "#fafbfd",
@@ -74,11 +84,12 @@ interface TerminalPaneProps {
   isDark: boolean;
   fontSize: number;
   fontFamily: string;
+  scrollback: number;
   searchToggleTick: number;
   focusTick?: number;
   registerWriter: (
-    sessionId: string,
-    writer: (data: string, rttMs?: number) => void
+    tabId: string,
+    writer: (data: Uint8Array, rttMs?: number) => void
   ) => () => void;
   registerReader?: (tabId: string, reader: TerminalReaderHandle) => () => void;
   onTerminalInput?: (tabId: string, data: string) => void;
@@ -97,6 +108,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   isDark,
   fontSize,
   fontFamily,
+  scrollback,
   searchToggleTick,
   focusTick,
   registerWriter,
@@ -110,12 +122,11 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
-  const webglRef = useRef<WebglAddon | null>(null);
   const forceRepaintRef = useRef<(() => void) | null>(null);
   const sessionIdRef = useRef<string | null>(sessionId);
   const isDarkRef = useRef<boolean>(isDark);
   const isVisibleRef = useRef<boolean>(isVisible);
-  const hiddenBufferRef = useRef<string[]>([]);
+  const hiddenBufferRef = useRef<Uint8Array[]>([]);
   const hiddenBufferBytesRef = useRef<number>(0);
   const hiddenFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastKeyTimeRef = useRef<number | null>(null);
@@ -152,7 +163,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       lineHeight: 1.25,
       cursorBlink: true,
       cursorStyle: "bar",
-      scrollback: 3000,
+      scrollback,
       macOptionIsMeta: false,
       minimumContrastRatio: isDark ? 12 : 4.5,
       allowProposedApi: true,
@@ -196,7 +207,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
 
     term.open(el);
 
-    const safeFit = (forceRedraw = false) => {
+    const safeFit = () => {
       if (
         !el.isConnected ||
         el.clientWidth < 20 ||
@@ -208,13 +219,6 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       }
       try {
         fitRef.current.fit();
-        if (forceRedraw) {
-          try {
-            webglRef.current?.clearTextureAtlas();
-          } catch {
-            // Ignore WebGL atlas clear errors
-          }
-        }
         if (termRef.current.rows > 0) {
           termRef.current.refresh(0, termRef.current.rows - 1);
         }
@@ -232,18 +236,18 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     termRef.current = term;
     fitRef.current = fit;
     searchRef.current = search;
-    forceRepaintRef.current = () => safeFit(true);
+    forceRepaintRef.current = safeFit;
     safeFit();
 
     let attachedRaf: number | null = null;
     const onTerminalAttached = (ev: Event) => {
       const detail = (ev as CustomEvent<{ tabId?: string }>).detail;
       if (detail?.tabId !== tabId) return;
-      safeFit(true);
+      safeFit();
       if (attachedRaf !== null) cancelAnimationFrame(attachedRaf);
       attachedRaf = requestAnimationFrame(() => {
         attachedRaf = null;
-        safeFit(true);
+        safeFit();
       });
     };
     window.addEventListener("myssh-terminal-attached", onTerminalAttached);
@@ -268,7 +272,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     const resizeObserver = new ResizeObserver(() => {
       if (resizeTimer) clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => safeFit(false), 60);
+      resizeTimer = setTimeout(() => safeFit(), 60);
     });
     resizeObserver.observe(el);
 
@@ -293,11 +297,6 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         // Ignore cleanup errors
       }
       try {
-        webglRef.current?.dispose();
-      } catch {
-        // Ignore WebGL cleanup errors on unmount
-      }
-      try {
         term.dispose();
       } catch {
         // Ignore terminal dispose errors
@@ -305,69 +304,47 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       termRef.current = null;
       fitRef.current = null;
       searchRef.current = null;
-      webglRef.current = null;
       forceRepaintRef.current = null;
     };
   }, []);
 
-  // Only keep GPU WebGL contexts alive for currently visible panes (splits).
-  // Hidden background tabs release their WebGL context immediately to prevent
-  // WKWebView GPU context thrashing when many tabs are open.
+  // Flush any binary output coalesced while this tab was hidden when it becomes visible again.
+  // Uses xterm.js DOM renderer (no WebglAddon) to avoid WKWebView GPU framebuffer & WebGL
+  // context-churn memory growth across long-running sessions.
   useEffect(() => {
     const term = termRef.current;
-    if (!term) return;
+    if (!term || !isVisible) return;
 
-    if (isVisible) {
-      // Flush any output buffered while this tab was hidden
-      if (hiddenFlushTimerRef.current) {
-        clearTimeout(hiddenFlushTimerRef.current);
-        hiddenFlushTimerRef.current = null;
-      }
-      if (hiddenBufferRef.current.length > 0) {
-        const chunk = hiddenBufferRef.current.join("");
-        hiddenBufferRef.current = [];
-        hiddenBufferBytesRef.current = 0;
-        try {
-          term.write(chunk);
-        } catch {
-          // Ignore write errors
-        }
-      }
-
-      if (!webglRef.current) {
-        try {
-          const addon = new WebglAddon();
-          addon.onContextLoss(() => {
-            try {
-              addon.dispose();
-            } catch {
-              // Ignore dispose errors on context loss
-            }
-            if (webglRef.current === addon) {
-              webglRef.current = null;
-            }
-          });
-          term.loadAddon(addon);
-          webglRef.current = addon;
-        } catch {
-          webglRef.current = null;
-        }
-      }
-      const raf = requestAnimationFrame(() => {
-        forceRepaintRef.current?.();
-      });
-      return () => cancelAnimationFrame(raf);
-    } else {
-      if (webglRef.current) {
-        try {
-          webglRef.current.dispose();
-        } catch {
-          // Ignore dispose errors
-        }
-        webglRef.current = null;
+    if (hiddenFlushTimerRef.current) {
+      clearTimeout(hiddenFlushTimerRef.current);
+      hiddenFlushTimerRef.current = null;
+    }
+    if (hiddenBufferRef.current.length > 0) {
+      const merged = concatUint8Arrays(
+        hiddenBufferRef.current,
+        hiddenBufferBytesRef.current
+      );
+      hiddenBufferRef.current = [];
+      hiddenBufferBytesRef.current = 0;
+      try {
+        term.write(merged);
+      } catch {
+        // Ignore write errors
       }
     }
+
+    const raf = requestAnimationFrame(() => {
+      forceRepaintRef.current?.();
+    });
+    return () => cancelAnimationFrame(raf);
   }, [isVisible]);
+
+  // Dynamically update scrollback buffer size from settings
+  useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.scrollback = scrollback;
+    }
+  }, [scrollback]);
 
   // Dynamically follow light/dark mode
   useEffect(() => {
@@ -457,40 +434,51 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
           return "";
         }
       },
+      clearBuffer: () => {
+        try {
+          hiddenBufferRef.current = [];
+          hiddenBufferBytesRef.current = 0;
+          termRef.current?.clear();
+        } catch {
+          // Ignore clear errors
+        }
+      },
     });
   }, [tabId, registerReader]);
 
-  // Register O(1) writer callback with the single central pty-output dispatcher in App.
-  // Visible terminals write immediately; hidden tabs coalesce into 250ms batches (capped at 256 KB)
-  // to save CPU and prevent background log bursts from spiking WebKit JS heap memory.
+  // Register O(1) binary writer callback with the per-tab Tauri Channel router in App.
+  // Visible terminals write Uint8Array directly; hidden tabs coalesce into 250ms batches
+  // (capped at 256 KB) to save CPU and keep WebKit JS heap flat under heavy log output.
   useEffect(() => {
-    if (!sessionId) return;
     const MAX_HIDDEN_BUFFER_BYTES = 256 * 1024;
-    return registerWriter(sessionId, (data, rttMs) => {
+    return registerWriter(tabId, (data, rttMs) => {
       if (!isVisibleRef.current) {
-        if (data.length >= MAX_HIDDEN_BUFFER_BYTES) {
-          hiddenBufferRef.current = [data.slice(-MAX_HIDDEN_BUFFER_BYTES)];
+        if (data.byteLength >= MAX_HIDDEN_BUFFER_BYTES) {
+          hiddenBufferRef.current = [data.subarray(data.byteLength - MAX_HIDDEN_BUFFER_BYTES)];
           hiddenBufferBytesRef.current = MAX_HIDDEN_BUFFER_BYTES;
         } else {
           hiddenBufferRef.current.push(data);
-          hiddenBufferBytesRef.current += data.length;
+          hiddenBufferBytesRef.current += data.byteLength;
           while (
             hiddenBufferBytesRef.current > MAX_HIDDEN_BUFFER_BYTES &&
             hiddenBufferRef.current.length > 1
           ) {
             const dropped = hiddenBufferRef.current.shift();
-            if (dropped) hiddenBufferBytesRef.current -= dropped.length;
+            if (dropped) hiddenBufferBytesRef.current -= dropped.byteLength;
           }
         }
         if (!hiddenFlushTimerRef.current) {
           hiddenFlushTimerRef.current = setTimeout(() => {
             hiddenFlushTimerRef.current = null;
             if (hiddenBufferRef.current.length === 0) return;
-            const chunk = hiddenBufferRef.current.join("");
+            const merged = concatUint8Arrays(
+              hiddenBufferRef.current,
+              hiddenBufferBytesRef.current
+            );
             hiddenBufferRef.current = [];
             hiddenBufferBytesRef.current = 0;
             try {
-              termRef.current?.write(chunk);
+              termRef.current?.write(merged);
             } catch {
               // Ignore write to disposed terminal
             }
@@ -522,7 +510,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         // Ignore write to disposed terminal
       }
     });
-  }, [sessionId, registerWriter, tabId]);
+  }, [registerWriter, tabId]);
 
   // Keyboard shortcuts: Cmd+F search, Cmd+=/- zoom
   useEffect(() => {

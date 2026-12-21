@@ -6,8 +6,17 @@ export interface AppSettings {
   themeMode: ThemeMode;
   fontSize: number;
   fontFamily: string;
+  scrollback: number;
   sidebarCollapsed: boolean;
 }
+
+export const SCROLLBACK_PRESETS = [
+  { label: "1,000 行（最省内存）", value: 1000 },
+  { label: "1,500 行（推荐）", value: 1500 },
+  { label: "2,000 行", value: 2000 },
+  { label: "3,000 行", value: 3000 },
+  { label: "5,000 行", value: 5000 },
+];
 
 export const FONT_PRESETS = [
   {
@@ -34,6 +43,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   themeMode: "system",
   fontSize: 15,
   fontFamily: FONT_PRESETS[0].value,
+  scrollback: 1500,
   sidebarCollapsed: false,
 };
 
@@ -59,6 +69,12 @@ function loadSettings(): AppSettings {
         typeof parsed.fontFamily === "string" && parsed.fontFamily.trim()
           ? parsed.fontFamily
           : DEFAULT_SETTINGS.fontFamily,
+      scrollback:
+        typeof parsed.scrollback === "number" &&
+        parsed.scrollback >= 500 &&
+        parsed.scrollback <= 10000
+          ? parsed.scrollback
+          : DEFAULT_SETTINGS.scrollback,
       sidebarCollapsed: Boolean(parsed.sidebarCollapsed),
     };
   } catch {

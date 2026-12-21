@@ -14,6 +14,7 @@ import {
 import {
   DEFAULT_SETTINGS,
   FONT_PRESETS,
+  SCROLLBACK_PRESETS,
   type AppSettings,
   type ThemeMode,
 } from "../hooks/useAppSettings";
@@ -151,6 +152,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             >
               Linux prod-api-01 6.8.0-45-generic x86_64
             </div>
+          </div>
+
+          {/* Scrollback Limit */}
+          <div>
+            <label className="block text-slate-600 dark:text-slate-400 font-medium mb-1.5">
+              终端历史回滚行数
+            </label>
+            <CustomSelect
+              value={String(settings.scrollback)}
+              options={SCROLLBACK_PRESETS.map((preset) => ({
+                value: String(preset.value),
+                label: preset.label,
+              }))}
+              onChange={(val) => onUpdate({ scrollback: Number(val) })}
+            />
           </div>
 
           {/* Sidebar Default State */}
