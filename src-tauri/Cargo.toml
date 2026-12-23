@@ -1,6 +1,6 @@
 [package]
 name = "myssh"
-version = "0.1.4"
+version = "0.1.5"
 description = "macOS SSH client with adaptive UTF-8/GBK encoding, SFTP transfer, and AI troubleshooting assistant"
 authors = ["shushurenlei"]
 edition = "2021"
