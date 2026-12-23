@@ -27,7 +27,12 @@ import type {
   EffectiveEncoding,
   EncodingPreference,
   HostMetadata,
+  McpActivityEvent,
+  McpApprovalRequest,
+  McpApprovalStatusEvent,
+  McpTerminalSnapshot,
   SshHostConfig,
+  TerminalCommandPreview,
   TerminalReaderHandle,
   TerminalTab,
 } from "./types";
@@ -60,6 +65,10 @@ import { DockLayout } from "./components/DockLayout";
 import { BroadcastBar } from "./components/BroadcastBar";
 import { PublicKeysModal } from "./components/PublicKeysModal";
 import { AiPanel } from "./components/AiPanel";
+import {
+  McpApprovalOverlay,
+  type McpApprovalItem,
+} from "./components/McpApprovalOverlay";
 import { useAppUpdater } from "./hooks/useAppUpdater";
 
 interface PtyEncodingPayload {
@@ -258,6 +267,11 @@ export function App() {
   const [showSftpDrawer, setShowSftpDrawer] = useState(false);
   const [showSnippetsDrawer, setShowSnippetsDrawer] = useState(false);
   const [showAiDrawer, setShowAiDrawer] = useState(false);
+
+  // Pending / running local MCP terminal command approval cards
+  const [mcpApprovals, setMcpApprovals] = useState<McpApprovalItem[]>([]);
+  const mcpApprovalsRef = useRef<McpApprovalItem[]>(mcpApprovals);
+  mcpApprovalsRef.current = mcpApprovals;
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -517,6 +531,235 @@ export function App() {
   const isActiveSftpOpen = Boolean(
     showSftpDrawer && activeTerminalTab && !activeTerminalTab.isLocal
   );
+
+  // Sync active terminal metadata table to Rust local MCP server
+  useEffect(() => {
+    const activeId = activeTerminalTab?.id ?? null;
+    const snapshots: McpTerminalSnapshot[] = tabs.map((t) => ({
+      tabId: t.id,
+      sessionId: t.sessionId,
+      label: t.isLocal
+        ? "本机终端"
+        : t.host.displayName || t.host.aliases[0] || t.host.host,
+      isLocal: Boolean(t.isLocal),
+      cwd: t.cwd ?? null,
+      encoding: t.effectiveEncoding,
+      status: t.status,
+      isActive: t.id === activeId,
+    }));
+    const timer = setTimeout(() => {
+      api.mcpSyncTerminals(snapshots).catch(() => {});
+    }, 100);
+    return () => clearTimeout(timer);
+  }, [tabs, activeTerminalTab?.id]);
+
+  // Listen to local MCP server events (activity toast + approval request + execution status)
+  useEffect(() => {
+    let unlistenReq: (() => void) | null = null;
+    let unlistenStatus: (() => void) | null = null;
+    let unlistenActivity: (() => void) | null = null;
+
+    listen<McpApprovalRequest>("mcp-approval-request", (event) => {
+      const req = event.payload;
+      setMcpApprovals((prev) => {
+        if (prev.some((it) => it.request.requestId === req.requestId)) {
+          return prev;
+        }
+        return [
+          ...prev,
+          {
+            request: req,
+            preview: req.preview,
+            editedCommand: req.preview.command,
+            status: "pending",
+          },
+        ];
+      });
+    }).then((fn) => {
+      unlistenReq = fn;
+    });
+
+    listen<McpApprovalStatusEvent>("mcp-approval-status", (event) => {
+      const st = event.payload;
+      if (st.status === "running") {
+        setMcpApprovals((prev) =>
+          prev.map((it) =>
+            it.request.requestId === st.requestId
+              ? {
+                  ...it,
+                  status: "running",
+                  submitting: false,
+                  editedCommand: st.command ?? it.editedCommand,
+                }
+              : it
+          )
+        );
+        return;
+      }
+
+      setMcpApprovals((prev) =>
+        prev.filter((it) => it.request.requestId !== st.requestId)
+      );
+
+      if (st.status === "done") {
+        if (st.timedOut) {
+          showToast("MCP 命令执行超时，已强脱敏回传部分输出");
+        } else {
+          const redactPart =
+            st.redactions > 0 ? ` · 已脱敏 ${st.redactions} 处` : "";
+          showToast(
+            `MCP 命令执行完成（退出码 ${st.exitCode ?? 0}${redactPart}）`
+          );
+        }
+      } else if (st.status === "cancelled") {
+        showToast(st.message || "MCP 命令已中止");
+      } else if (st.status === "timeout") {
+        showToast(st.message || "MCP 审批超时，已自动拒绝");
+      } else if (st.status === "rejected") {
+        showToast("已拒绝 MCP 终端执行请求");
+      } else if (st.status === "error") {
+        showToast(st.message ? `MCP 执行失败：${st.message}` : "MCP 命令执行失败");
+      }
+    }).then((fn) => {
+      unlistenStatus = fn;
+    });
+
+    listen<McpActivityEvent>("mcp-activity", (event) => {
+      if (event.payload.message) {
+        showToast(event.payload.message);
+      }
+    }).then((fn) => {
+      unlistenActivity = fn;
+    });
+
+    return () => {
+      if (unlistenReq) unlistenReq();
+      if (unlistenStatus) unlistenStatus();
+      if (unlistenActivity) unlistenActivity();
+    };
+  }, [showToast]);
+
+  const activateTerminalTab = useCallback((tabId: string) => {
+    setDockRoot((prev) => {
+      if (!prev) return prev;
+      const itemId = `term-${tabId}`;
+      const pane = findPaneContainingItem(prev, itemId);
+      if (!pane) return prev;
+      setFocusedPaneId(pane.id);
+      return setActiveItemInPane(prev, pane.id, itemId);
+    });
+    setLastActiveTerminalId(tabId);
+    setFocusTerminalTick((n) => n + 1);
+  }, []);
+
+  const handleUpdateMcpEditedCommand = useCallback(
+    (requestId: string, nextCommand: string) => {
+      setMcpApprovals((prev) =>
+        prev.map((it) =>
+          it.request.requestId === requestId
+            ? { ...it, editedCommand: nextCommand }
+            : it
+        )
+      );
+    },
+    []
+  );
+
+  const handleUpdateMcpPreview = useCallback(
+    (requestId: string, preview: TerminalCommandPreview) => {
+      setMcpApprovals((prev) =>
+        prev.map((it) =>
+          it.request.requestId === requestId ? { ...it, preview } : it
+        )
+      );
+    },
+    []
+  );
+
+  const handleApproveMcpApproval = useCallback(
+    async (requestId: string) => {
+      const item = mcpApprovalsRef.current.find(
+        (it) => it.request.requestId === requestId
+      );
+      if (!item || item.status !== "pending") return;
+
+      const finalCmd = item.editedCommand.trim();
+      if (!finalCmd) return;
+
+      setMcpApprovals((prev) =>
+        prev.map((it) =>
+          it.request.requestId === requestId ? { ...it, submitting: true } : it
+        )
+      );
+
+      try {
+        const checked = await api.mcpPreviewCommand(
+          finalCmd,
+          item.request.preview.reason
+        );
+        if (checked.riskLevel === "blocked") {
+          setMcpApprovals((prev) =>
+            prev.map((it) =>
+              it.request.requestId === requestId
+                ? { ...it, preview: checked, submitting: false }
+                : it
+            )
+          );
+          return;
+        }
+
+        // Automatically switch to target terminal so the user can watch live execution
+        activateTerminalTab(item.request.tabId);
+
+        await api.mcpRespondApproval(requestId, true, finalCmd);
+        setMcpApprovals((prev) =>
+          prev.map((it) =>
+            it.request.requestId === requestId
+              ? {
+                  ...it,
+                  preview: checked,
+                  editedCommand: finalCmd,
+                  status: "running",
+                  submitting: false,
+                }
+              : it
+          )
+        );
+      } catch (err) {
+        setMcpApprovals((prev) =>
+          prev.filter((it) => it.request.requestId !== requestId)
+        );
+        showToast(String(err));
+      }
+    },
+    [activateTerminalTab, showToast]
+  );
+
+  const handleRejectMcpApproval = useCallback(
+    async (requestId: string) => {
+      setMcpApprovals((prev) =>
+        prev.map((it) =>
+          it.request.requestId === requestId ? { ...it, submitting: true } : it
+        )
+      );
+      try {
+        await api.mcpRespondApproval(requestId, false, null);
+        setMcpApprovals((prev) =>
+          prev.filter((it) => it.request.requestId !== requestId)
+        );
+      } catch (err) {
+        setMcpApprovals((prev) =>
+          prev.filter((it) => it.request.requestId !== requestId)
+        );
+        showToast(String(err));
+      }
+    },
+    [showToast]
+  );
+
+  const getTerminalRecentLinesForMcp = useCallback((tabId: string) => {
+    return termReadersRef.current.get(tabId)?.getRecentLines(4) ?? "";
+  }, []);
 
   // Listen to backend PTY output (single central router), encoding, exit, and CWD events
   useEffect(() => {
@@ -1537,6 +1780,7 @@ export function App() {
           settings={settings}
           updater={updater}
           onUpdate={updateSettings}
+          onNotify={showToast}
           onClose={() => setSettingsOpen(false)}
         />
       )}
@@ -1579,6 +1823,21 @@ export function App() {
           }}
           onNotify={showToast}
           onClose={() => setPublicKeysOpen(false)}
+        />
+      )}
+
+      {/* Bottom-right non-blocking MCP Command Approval Floating Overlay */}
+      {mcpApprovals.length > 0 && (
+        <McpApprovalOverlay
+          items={mcpApprovals}
+          activeTabId={activeTerminalTab?.id ?? null}
+          getTerminalRecentLines={getTerminalRecentLinesForMcp}
+          onFocusTerminal={activateTerminalTab}
+          onUpdateEditedCommand={handleUpdateMcpEditedCommand}
+          onUpdatePreview={handleUpdateMcpPreview}
+          onApprove={handleApproveMcpApproval}
+          onReject={handleRejectMcpApproval}
+          onNotify={showToast}
         />
       )}
 

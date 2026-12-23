@@ -5,7 +5,7 @@ use crate::encoding::{
 use crate::ssh_config::{mark_host_connected, EncodingPreference};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::process::Command;
 use std::sync::mpsc;
@@ -231,6 +231,81 @@ fn extract_captured_output(raw: &str, echo_anchor: &str, end_prefix: &str) -> St
     slice.trim_matches('\n').to_string()
 }
 
+const RECENT_BUFFER_MAX_LINES: usize = 200;
+const RECENT_BUFFER_MAX_BYTES: usize = 32 * 1024;
+const RECENT_BUFFER_MAX_SINGLE_LINE: usize = 8 * 1024;
+
+struct RecentOutputBuffer {
+    lines: VecDeque<String>,
+    partial: String,
+    total_bytes: usize,
+}
+
+impl RecentOutputBuffer {
+    fn new() -> Self {
+        Self {
+            lines: VecDeque::with_capacity(RECENT_BUFFER_MAX_LINES),
+            partial: String::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn feed(&mut self, chunk: &str) {
+        let stripped = strip_ansi_escapes(chunk);
+        if stripped.is_empty() {
+            return;
+        }
+
+        let mut parts = stripped.split('\n').peekable();
+        while let Some(part) = parts.next() {
+            self.partial.push_str(part);
+            if self.partial.len() > RECENT_BUFFER_MAX_SINGLE_LINE {
+                let mut start = self.partial.len() - RECENT_BUFFER_MAX_SINGLE_LINE;
+                while start < self.partial.len() && !self.partial.is_char_boundary(start) {
+                    start += 1;
+                }
+                self.partial.drain(..start);
+            }
+
+            // If there is another part after this one, a '\n' terminated this line
+            if parts.peek().is_some() {
+                let finished = std::mem::take(&mut self.partial);
+                self.total_bytes += finished.len() + 1;
+                self.lines.push_back(finished);
+            }
+        }
+
+        while self.lines.len() > RECENT_BUFFER_MAX_LINES
+            || (self.total_bytes + self.partial.len() > RECENT_BUFFER_MAX_BYTES
+                && !self.lines.is_empty())
+        {
+            if let Some(removed) = self.lines.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len() + 1);
+            }
+        }
+    }
+
+    fn read_recent(&self, max_lines: usize) -> String {
+        let limit = max_lines.clamp(1, RECENT_BUFFER_MAX_LINES);
+        let has_partial = !self.partial.is_empty();
+        let total = self.lines.len() + usize::from(has_partial);
+        if total == 0 {
+            return String::new();
+        }
+        let skip = total.saturating_sub(limit);
+        let mut out: Vec<&str> = Vec::with_capacity(limit.min(total));
+        for line in self.lines.iter().skip(skip) {
+            out.push(line.as_str());
+        }
+        if has_partial && out.len() < limit {
+            out.push(self.partial.as_str());
+        }
+        out.join("\n")
+    }
+}
+
+type SharedRecentOutput = Arc<Mutex<RecentOutputBuffer>>;
+
 pub struct PtySession {
     pub master: Mutex<Box<dyn MasterPty + Send>>,
     pub writer: Mutex<Box<dyn Write + Send>>,
@@ -238,18 +313,23 @@ pub struct PtySession {
     pub child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
     pub input_mark: InputMark,
     active_capture: SharedCapture,
+    recent_output: SharedRecentOutput,
 }
 
 pub struct PtyManager {
     sessions: Mutex<HashMap<String, Arc<PtySession>>>,
+    #[cfg(test)]
+    test_recent_buffers: Mutex<HashMap<String, SharedRecentOutput>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_pty_pump(
     mut reader: Box<dyn Read + Send>,
     decoder: Arc<Mutex<AdaptiveDecoder>>,
     child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
     input_mark: InputMark,
     active_capture: SharedCapture,
+    recent_output: SharedRecentOutput,
     app: AppHandle,
     session_id: String,
     on_output: Channel<InvokeResponseBody>,
@@ -336,6 +416,9 @@ fn spawn_pty_pump(
             };
 
             if !text.is_empty() {
+                if let Ok(mut recent) = recent_output.lock() {
+                    recent.feed(&text);
+                }
                 if let Some(new_cwd) = cwd_tracker.feed(&text) {
                     let _ = app.emit(
                         "pty-cwd-changed",
@@ -406,7 +489,19 @@ impl PtyManager {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            test_recent_buffers: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub fn insert_test_recent_output(&self, session_id: &str, text: &str) {
+        let buf = Arc::new(Mutex::new(RecentOutputBuffer::new()));
+        buf.lock().unwrap().feed(text);
+        self.test_recent_buffers
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), buf);
     }
 
     pub fn control_path_arg() -> String {
@@ -523,6 +618,7 @@ impl PtyManager {
         let child_arc = Arc::new(Mutex::new(child));
         let input_mark: InputMark = Arc::new(Mutex::new(None));
         let active_capture: SharedCapture = Arc::new(Mutex::new(None));
+        let recent_output: SharedRecentOutput = Arc::new(Mutex::new(RecentOutputBuffer::new()));
         let session_id = Uuid::new_v4().to_string();
         mark_host_connected(&host);
 
@@ -533,6 +629,7 @@ impl PtyManager {
             Arc::clone(&child_arc),
             Arc::clone(&input_mark),
             Arc::clone(&active_capture),
+            Arc::clone(&recent_output),
             app.clone(),
             session_id.clone(),
             on_output,
@@ -625,6 +722,7 @@ impl PtyManager {
             child: child_arc,
             input_mark,
             active_capture,
+            recent_output,
         });
 
         self.sessions
@@ -683,6 +781,7 @@ impl PtyManager {
         let child_arc = Arc::new(Mutex::new(child));
         let input_mark: InputMark = Arc::new(Mutex::new(None));
         let active_capture: SharedCapture = Arc::new(Mutex::new(None));
+        let recent_output: SharedRecentOutput = Arc::new(Mutex::new(RecentOutputBuffer::new()));
         let decoder = Arc::new(Mutex::new(AdaptiveDecoder::new(SessionEncodingMode::Auto)));
         let session_id = Uuid::new_v4().to_string();
 
@@ -692,6 +791,7 @@ impl PtyManager {
             Arc::clone(&child_arc),
             Arc::clone(&input_mark),
             Arc::clone(&active_capture),
+            Arc::clone(&recent_output),
             app,
             session_id.clone(),
             on_output,
@@ -704,6 +804,7 @@ impl PtyManager {
             child: child_arc,
             input_mark,
             active_capture,
+            recent_output,
         });
 
         self.sessions
@@ -785,6 +886,19 @@ impl PtyManager {
         let mut dec = session.decoder.lock().unwrap();
         dec.set_mode(mode);
         Ok(dec.effective_encoding())
+    }
+
+    /// Reads the most recent ANSI-stripped lines from a session's rolling buffer.
+    pub fn read_recent_lines(&self, session_id: &str, max_lines: usize) -> Result<String, String> {
+        #[cfg(test)]
+        {
+            if let Some(buf) = self.test_recent_buffers.lock().unwrap().get(session_id).cloned() {
+                return Ok(buf.lock().unwrap().read_recent(max_lines));
+            }
+        }
+        let session = self.get_session(session_id)?;
+        let recent = session.recent_output.lock().unwrap();
+        Ok(recent.read_recent(max_lines))
     }
 
     /// Executes a command visibly inside the user's live PTY terminal so every character
@@ -946,5 +1060,22 @@ mod tests {
         assert!(!outcome.timed_out);
         assert!(!outcome.cancelled);
         assert_eq!(outcome.output, "hello.log\nline 2");
+    }
+
+    #[test]
+    fn test_recent_output_buffer_rolling_and_ansi_strip() {
+        let mut buf = RecentOutputBuffer::new();
+        for i in 1..=250 {
+            buf.feed(&format!("\x1b[36mline-{}\x1b[0m\r\n", i));
+        }
+        buf.feed("prompt$ ");
+
+        let last3 = buf.read_recent(3);
+        assert_eq!(last3, "line-249\nline-250\nprompt$ ");
+
+        let all = buf.read_recent(500);
+        let lines: Vec<&str> = all.lines().collect();
+        assert_eq!(lines.len(), 200);
+        assert_eq!(lines.last().copied(), Some("prompt$ "));
     }
 }

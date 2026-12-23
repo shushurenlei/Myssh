@@ -1,6 +1,7 @@
 mod ai_assistant;
 mod cwd_tracker;
 mod encoding;
+mod mcp_server;
 mod pty_manager;
 mod sftp_manager;
 mod ssh_config;
@@ -10,6 +11,7 @@ use ai_assistant::{
     RedactionResult, TerminalCommandPreview, TerminalCommandResult,
 };
 use encoding::{EffectiveEncoding, SessionEncodingMode};
+use mcp_server::{McpServerManager, McpStatus, TerminalSnapshot};
 use pty_manager::PtyManager;
 use sftp_manager::{RemoteFileEntry, SftpTarget};
 use ssh_config::{
@@ -24,6 +26,7 @@ use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 
 struct AppState {
     pty: Arc<PtyManager>,
+    mcp: Arc<McpServerManager>,
 }
 
 #[tauri::command]
@@ -552,18 +555,73 @@ async fn ai_cancel_terminal_command(
         .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+fn mcp_get_status(state: State<'_, AppState>) -> McpStatus {
+    state.mcp.get_status()
+}
+
+#[tauri::command]
+async fn mcp_update_config(
+    state: State<'_, AppState>,
+    enabled: bool,
+    port: u16,
+) -> Result<McpStatus, String> {
+    let mcp = Arc::clone(&state.mcp);
+    tauri::async_runtime::spawn_blocking(move || mcp.update_config(enabled, port))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mcp_regenerate_token(state: State<'_, AppState>) -> Result<McpStatus, String> {
+    let mcp = Arc::clone(&state.mcp);
+    tauri::async_runtime::spawn_blocking(move || mcp.regenerate_token())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn mcp_sync_terminals(state: State<'_, AppState>, terminals: Vec<TerminalSnapshot>) {
+    state.mcp.sync_terminals(terminals);
+}
+
+#[tauri::command]
+fn mcp_respond_approval(
+    state: State<'_, AppState>,
+    request_id: String,
+    approved: bool,
+    edited_command: Option<String>,
+) -> Result<(), String> {
+    state
+        .mcp
+        .respond_approval(&request_id, approved, edited_command)
+}
+
+#[tauri::command]
+fn mcp_preview_command(command: String, reason: Option<String>) -> TerminalCommandPreview {
+    ai_assistant::classify_terminal_command(&command, reason.as_deref())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let pty = Arc::new(PtyManager::new());
+    let mcp = Arc::new(McpServerManager::new(Arc::clone(&pty)));
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState {
-            pty: Arc::new(PtyManager::new()),
+        .manage(AppState { pty, mcp })
+        .setup(|app| {
+            let handle = app.handle().clone();
+            app.state::<AppState>().mcp.attach_and_autostart(handle);
+            Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::Destroyed = event {
-                window.app_handle().state::<AppState>().pty.close_all_sessions();
+                let state = window.app_handle().state::<AppState>();
+                state.mcp.shutdown();
+                state.pty.close_all_sessions();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -601,13 +659,21 @@ pub fn run() {
             ai_preview_terminal_command,
             ai_exec_terminal_command,
             ai_cancel_terminal_command,
+            mcp_get_status,
+            mcp_update_config,
+            mcp_regenerate_token,
+            mcp_sync_terminals,
+            mcp_respond_approval,
+            mcp_preview_command,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MySSH application");
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
-            app_handle.state::<AppState>().pty.close_all_sessions();
+            let state = app_handle.state::<AppState>();
+            state.mcp.shutdown();
+            state.pty.close_all_sessions();
         }
     });
 }

@@ -183,3 +183,53 @@ export interface TerminalReaderHandle {
   getRecentLines: (maxLines: number) => string;
   clearBuffer: () => void;
 }
+
+export interface McpConfig {
+  enabled: boolean;
+  port: number;
+  token: string;
+}
+
+export interface McpStatus {
+  config: McpConfig;
+  running: boolean;
+  endpoint: string;
+  lastError?: string | null;
+}
+
+export interface McpTerminalSnapshot {
+  tabId: string;
+  sessionId: string | null;
+  label: string;
+  isLocal: boolean;
+  cwd?: string | null;
+  encoding: string;
+  status: string;
+  isActive: boolean;
+}
+
+export interface McpApprovalRequest {
+  requestId: string;
+  tabId: string;
+  sessionId: string;
+  terminalLabel: string;
+  preview: TerminalCommandPreview;
+  timeoutSecs: number;
+}
+
+export interface McpApprovalStatusEvent {
+  requestId: string;
+  status: "running" | "done" | "cancelled" | "rejected" | "timeout" | "error";
+  command?: string | null;
+  exitCode?: number | null;
+  timedOut: boolean;
+  cancelled: boolean;
+  redactions: number;
+  message?: string | null;
+}
+
+export interface McpActivityEvent {
+  kind: "read" | "blocked" | "info";
+  message: string;
+  terminalLabel?: string | null;
+}

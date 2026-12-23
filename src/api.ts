@@ -7,6 +7,8 @@ import type {
   EffectiveEncoding,
   EncodingPreference,
   HostMetadata,
+  McpStatus,
+  McpTerminalSnapshot,
   ModelTier,
   ProbeExecutionResult,
   ProbePreview,
@@ -203,6 +205,33 @@ export const api = {
 
   aiCancelTerminalCommand: (sessionId: string) =>
     invoke<void>("ai_cancel_terminal_command", { sessionId }),
+
+  mcpGetStatus: () => invoke<McpStatus>("mcp_get_status"),
+
+  mcpUpdateConfig: (enabled: boolean, port: number) =>
+    invoke<McpStatus>("mcp_update_config", { enabled, port }),
+
+  mcpRegenerateToken: () => invoke<McpStatus>("mcp_regenerate_token"),
+
+  mcpSyncTerminals: (terminals: McpTerminalSnapshot[]) =>
+    invoke<void>("mcp_sync_terminals", { terminals }),
+
+  mcpRespondApproval: (
+    requestId: string,
+    approved: boolean,
+    editedCommand?: string | null
+  ) =>
+    invoke<void>("mcp_respond_approval", {
+      requestId,
+      approved,
+      editedCommand: editedCommand ?? null,
+    }),
+
+  mcpPreviewCommand: (command: string, reason?: string | null) =>
+    invoke<TerminalCommandPreview>("mcp_preview_command", {
+      command,
+      reason: reason ?? null,
+    }),
 };
 
 export function hostToSftpTarget(h: SshHostConfig): SftpTarget {
