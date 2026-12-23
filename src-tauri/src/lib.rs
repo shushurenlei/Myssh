@@ -6,7 +6,8 @@ mod sftp_manager;
 mod ssh_config;
 
 use ai_assistant::{
-    AiChatMessage, AiConfig, ModelTier, ProbeExecutionResult, ProbePreview, RedactionResult,
+    AiChatMessage, AiConfig, CommandRiskLevel, ModelTier, ProbeExecutionResult, ProbePreview,
+    RedactionResult, TerminalCommandPreview, TerminalCommandResult,
 };
 use encoding::{EffectiveEncoding, SessionEncodingMode};
 use pty_manager::PtyManager;
@@ -497,6 +498,60 @@ async fn ai_execute_probe(
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+fn ai_preview_terminal_command(
+    command: String,
+    reason: Option<String>,
+) -> TerminalCommandPreview {
+    ai_assistant::classify_terminal_command(&command, reason.as_deref())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn ai_exec_terminal_command(
+    state: State<'_, AppState>,
+    session_id: String,
+    command: String,
+    timeout_secs: Option<u64>,
+    tier: ModelTier,
+    custom_keywords: Vec<String>,
+    existing_reverse_map: Option<std::collections::HashMap<String, String>>,
+) -> Result<TerminalCommandResult, String> {
+    let preview = ai_assistant::classify_terminal_command(&command, None);
+    if preview.risk_level == CommandRiskLevel::Blocked {
+        return Err(preview
+            .blocked_reason
+            .unwrap_or_else(|| "高危命令已被安全策略拦截".to_string()));
+    }
+
+    let pty = Arc::clone(&state.pty);
+    let secs = timeout_secs.unwrap_or(30).clamp(5, 60);
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome =
+            pty.exec_visible_command(&session_id, &command, std::time::Duration::from_secs(secs))?;
+        Ok(ai_assistant::redact_terminal_command_outcome(
+            &command,
+            outcome,
+            &tier,
+            &custom_keywords,
+            existing_reverse_map.as_ref(),
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn ai_cancel_terminal_command(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    let pty = Arc::clone(&state.pty);
+    tauri::async_runtime::spawn_blocking(move || pty.cancel_visible_command(&session_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -543,6 +598,9 @@ pub fn run() {
             ai_chat_stream,
             ai_preview_probe,
             ai_execute_probe,
+            ai_preview_terminal_command,
+            ai_exec_terminal_command,
+            ai_cancel_terminal_command,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MySSH application");

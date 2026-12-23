@@ -159,6 +159,25 @@ export interface ProbeExecutionResult {
   redaction: RedactionResult;
 }
 
+export type CommandRiskLevel = "readonly" | "mutating" | "blocked";
+
+export interface TerminalCommandPreview {
+  command: string;
+  reason: string;
+  riskLevel: CommandRiskLevel;
+  riskReasons: string[];
+  blockedReason?: string | null;
+}
+
+export interface TerminalCommandResult {
+  command: string;
+  exitCode?: number | null;
+  timedOut: boolean;
+  cancelled: boolean;
+  truncated: boolean;
+  redaction: RedactionResult;
+}
+
 export interface TerminalReaderHandle {
   getSelection: () => string;
   getRecentLines: (maxLines: number) => string;

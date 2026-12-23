@@ -63,12 +63,181 @@ pub struct PtyCwdEvent {
     pub cwd: String,
 }
 
+pub struct VisibleCommandOutcome {
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub truncated: bool,
+}
+
+struct ActiveCapture {
+    id: String,
+    end_prefix: String,
+    echo_anchor: String,
+    buffer: String,
+    tail_window: String,
+    truncated: bool,
+    max_bytes: usize,
+    tx: Option<mpsc::Sender<VisibleCommandOutcome>>,
+}
+
+impl ActiveCapture {
+    fn new(id: String, max_bytes: usize, tx: mpsc::Sender<VisibleCommandOutcome>) -> Self {
+        let end_prefix = format!("__MYSSH_E_{}_", id);
+        let echo_anchor = format!("'_E_{}_%d__\\n' $?", id);
+        Self {
+            id,
+            end_prefix,
+            echo_anchor,
+            buffer: String::with_capacity(4096),
+            tail_window: String::with_capacity(256),
+            truncated: false,
+            max_bytes,
+            tx: Some(tx),
+        }
+    }
+
+    /// Feeds decoded UTF-8 PTY output. Returns `true` if the command finished and was delivered.
+    fn feed(&mut self, chunk: &str) -> bool {
+        if !self.truncated {
+            let remaining = self.max_bytes.saturating_sub(self.buffer.len());
+            if chunk.len() <= remaining {
+                self.buffer.push_str(chunk);
+            } else {
+                let mut cut = remaining;
+                while cut > 0 && !chunk.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                self.buffer.push_str(&chunk[..cut]);
+                self.truncated = true;
+            }
+        }
+
+        // Always keep a sliding tail window so we detect the sentinel even if truncated or split across chunks
+        self.tail_window.push_str(chunk);
+        if self.tail_window.len() > 512 {
+            let mut start = self.tail_window.len() - 256;
+            while start < self.tail_window.len() && !self.tail_window.is_char_boundary(start) {
+                start += 1;
+            }
+            self.tail_window.drain(..start);
+        }
+
+        if let Some(exit_code) = find_done_marker(&self.tail_window, &self.end_prefix) {
+            self.finish(Some(exit_code), false, false);
+            return true;
+        }
+        false
+    }
+
+    fn finish(&mut self, exit_code: Option<i32>, timed_out: bool, cancelled: bool) {
+        if let Some(tx) = self.tx.take() {
+            let cleaned = extract_captured_output(
+                &self.buffer,
+                &self.echo_anchor,
+                &self.end_prefix,
+            );
+            let _ = tx.send(VisibleCommandOutcome {
+                output: cleaned,
+                exit_code,
+                timed_out,
+                cancelled,
+                truncated: self.truncated,
+            });
+        }
+    }
+}
+
+type SharedCapture = Arc<Mutex<Option<ActiveCapture>>>;
+
+fn find_done_marker(text: &str, end_prefix: &str) -> Option<i32> {
+    let idx = text.find(end_prefix)?;
+    let rest = &text[idx + end_prefix.len()..];
+    let end_idx = rest.find("__")?;
+    let code_str = &rest[..end_idx];
+    if code_str.is_empty() || !code_str.chars().all(|c| c.is_ascii_digit() || c == '-') {
+        return None;
+    }
+    code_str.parse::<i32>().ok()
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ ... final_byte (0x40..=0x7E)
+                Some('[') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... BEL or ESC \
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Two-byte ESC sequence (e.g. ESC ( B)
+                Some('(' | ')' | '*' | '+') => {
+                    chars.next();
+                    chars.next();
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if ch == '\r' || ch == '\x07' || ch == '\x08' {
+            continue;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn extract_captured_output(raw: &str, echo_anchor: &str, end_prefix: &str) -> String {
+    let stripped = strip_ansi_escapes(raw);
+    let mut slice = stripped.as_str();
+
+    // Skip past the echoed command line if present
+    if let Some(anchor_idx) = slice.find(echo_anchor) {
+        let after_anchor = &slice[anchor_idx + echo_anchor.len()..];
+        if let Some(nl_idx) = after_anchor.find('\n') {
+            slice = &after_anchor[nl_idx + 1..];
+        } else {
+            slice = "";
+        }
+    }
+
+    // Cut everything starting at the end sentinel marker
+    if let Some(end_idx) = slice.find(end_prefix) {
+        slice = &slice[..end_idx];
+    }
+
+    slice.trim_matches('\n').to_string()
+}
+
 pub struct PtySession {
     pub master: Mutex<Box<dyn MasterPty + Send>>,
     pub writer: Mutex<Box<dyn Write + Send>>,
     pub decoder: Arc<Mutex<AdaptiveDecoder>>,
     pub child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
     pub input_mark: InputMark,
+    active_capture: SharedCapture,
 }
 
 pub struct PtyManager {
@@ -80,6 +249,7 @@ fn spawn_pty_pump(
     decoder: Arc<Mutex<AdaptiveDecoder>>,
     child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
     input_mark: InputMark,
+    active_capture: SharedCapture,
     app: AppHandle,
     session_id: String,
     on_output: Channel<InvokeResponseBody>,
@@ -175,6 +345,15 @@ fn spawn_pty_pump(
                         },
                     );
                 }
+                // Feed visible AI command capture if one is active on this terminal
+                if let Ok(mut guard) = active_capture.lock() {
+                    if let Some(cap) = guard.as_mut() {
+                        if cap.feed(&text) {
+                            *guard = None;
+                        }
+                    }
+                }
+
                 // Send raw binary frame over Tauri Channel (zero JSON escaping/parsing overhead):
                 // [4-byte LE u32: rtt_ms * 10, or u32::MAX if none][UTF-8 bytes]
                 let rtt_header: u32 = match batch_rtt {
@@ -198,6 +377,13 @@ fn spawn_pty_pump(
                         source: "stream".to_string(),
                     },
                 );
+            }
+        }
+
+        // Complete any in-flight visible command capture if the PTY exits unexpectedly
+        if let Ok(mut guard) = active_capture.lock() {
+            if let Some(mut cap) = guard.take() {
+                cap.finish(None, false, true);
             }
         }
 
@@ -336,6 +522,7 @@ impl PtyManager {
 
         let child_arc = Arc::new(Mutex::new(child));
         let input_mark: InputMark = Arc::new(Mutex::new(None));
+        let active_capture: SharedCapture = Arc::new(Mutex::new(None));
         let session_id = Uuid::new_v4().to_string();
         mark_host_connected(&host);
 
@@ -345,6 +532,7 @@ impl PtyManager {
             Arc::clone(&decoder),
             Arc::clone(&child_arc),
             Arc::clone(&input_mark),
+            Arc::clone(&active_capture),
             app.clone(),
             session_id.clone(),
             on_output,
@@ -436,6 +624,7 @@ impl PtyManager {
             decoder,
             child: child_arc,
             input_mark,
+            active_capture,
         });
 
         self.sessions
@@ -493,6 +682,7 @@ impl PtyManager {
 
         let child_arc = Arc::new(Mutex::new(child));
         let input_mark: InputMark = Arc::new(Mutex::new(None));
+        let active_capture: SharedCapture = Arc::new(Mutex::new(None));
         let decoder = Arc::new(Mutex::new(AdaptiveDecoder::new(SessionEncodingMode::Auto)));
         let session_id = Uuid::new_v4().to_string();
 
@@ -501,6 +691,7 @@ impl PtyManager {
             Arc::clone(&decoder),
             Arc::clone(&child_arc),
             Arc::clone(&input_mark),
+            Arc::clone(&active_capture),
             app,
             session_id.clone(),
             on_output,
@@ -512,6 +703,7 @@ impl PtyManager {
             decoder,
             child: child_arc,
             input_mark,
+            active_capture,
         });
 
         self.sessions
@@ -595,6 +787,99 @@ impl PtyManager {
         Ok(dec.effective_encoding())
     }
 
+    /// Executes a command visibly inside the user's live PTY terminal so every character
+    /// and real-time output is directly observable. Captures stdout/stderr between injection
+    /// and a POSIX sentinel marker (with exit code, timeout, and Ctrl+C cancellation support).
+    pub fn exec_visible_command(
+        &self,
+        session_id: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<VisibleCommandOutcome, String> {
+        let session = self.get_session(session_id)?;
+        let cleaned_cmd = command
+            .trim()
+            .trim_end_matches(|c| c == ';' || c == '\r' || c == '\n')
+            .trim();
+        if cleaned_cmd.is_empty() {
+            return Err("命令不能为空".to_string());
+        }
+        if cleaned_cmd.contains('\n') || cleaned_cmd.contains('\r') {
+            return Err("终端协同仅支持单行命令，请拆分为单行后执行".to_string());
+        }
+
+        let short_id: String = Uuid::new_v4().simple().to_string().chars().take(8).collect();
+        let (tx, rx) = mpsc::channel::<VisibleCommandOutcome>();
+
+        {
+            let mut guard = session.active_capture.lock().unwrap();
+            if guard.is_some() {
+                return Err("当前终端已有一条 AI 命令正在执行，请等待完成或先点击停止".to_string());
+            }
+            *guard = Some(ActiveCapture::new(short_id.clone(), 64 * 1024, tx));
+        }
+
+        // Split the sentinel string literal with '' so the echoed command line never
+        // false-matches the executed sentinel `__MYSSH_E_<id>_<rc>__`.
+        let wrapped = format!(
+            "{}; printf '\\n__MYSSH''_E_{}_%d__\\n' $?\r",
+            cleaned_cmd, short_id
+        );
+
+        if let Err(err) = self.write_input(session_id, &wrapped) {
+            if let Ok(mut guard) = session.active_capture.lock() {
+                if guard.as_ref().map(|c| c.id.as_str()) == Some(short_id.as_str()) {
+                    *guard = None;
+                }
+            }
+            return Err(err);
+        }
+
+        match rx.recv_timeout(timeout) {
+            Ok(outcome) => Ok(outcome),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut guard = session.active_capture.lock().unwrap();
+                if let Some(mut cap) = guard.take() {
+                    let output = extract_captured_output(
+                        &cap.buffer,
+                        &cap.echo_anchor,
+                        &cap.end_prefix,
+                    );
+                    let truncated = cap.truncated;
+                    cap.tx = None;
+                    Ok(VisibleCommandOutcome {
+                        output,
+                        exit_code: None,
+                        timed_out: true,
+                        cancelled: false,
+                        truncated,
+                    })
+                } else {
+                    Ok(VisibleCommandOutcome {
+                        output: String::new(),
+                        exit_code: None,
+                        timed_out: true,
+                        cancelled: false,
+                        truncated: false,
+                    })
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("终端会话已关闭".to_string()),
+        }
+    }
+
+    /// Sends Ctrl+C (`\x03`) to the active PTY and immediately aborts any in-flight AI capture.
+    pub fn cancel_visible_command(&self, session_id: &str) -> Result<(), String> {
+        let session = self.get_session(session_id)?;
+        let _ = self.write_input(session_id, "\x03");
+        if let Ok(mut guard) = session.active_capture.lock() {
+            if let Some(mut cap) = guard.take() {
+                cap.finish(None, false, true);
+            }
+        }
+        Ok(())
+    }
+
     pub fn close_session(&self, session_id: &str) -> Result<(), String> {
         // Remove from map first, then kill/wait outside the global lock
         let removed = {
@@ -638,5 +923,28 @@ impl PtyManager {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_visible_capture_sentinel_and_ansi_strip() {
+        let (tx, rx) = mpsc::channel();
+        let mut cap = ActiveCapture::new("abcd1234".to_string(), 16 * 1024, tx);
+
+        // Echoed command line (contains split literal, must NOT trigger early!)
+        assert!(!cap.feed("ls -la; printf '\\n__MYSSH''_E_abcd1234_%d__\\n' $?\r\n"));
+        // Real colored output split across two chunks
+        assert!(!cap.feed("\x1b[32mhello.log\x1b[0m\r\nline 2\r\n__MYSSH_E_ab"));
+        assert!(cap.feed("cd1234_0__\r\napps@host:~$ "));
+
+        let outcome = rx.try_recv().expect("should deliver capture outcome");
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(!outcome.timed_out);
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.output, "hello.log\nline 2");
     }
 }

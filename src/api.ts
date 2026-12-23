@@ -15,6 +15,8 @@ import type {
   SftpTarget,
   SshHostConfig,
   SshPublicKeyInfo,
+  TerminalCommandPreview,
+  TerminalCommandResult,
 } from "./types";
 
 export const api = {
@@ -183,6 +185,24 @@ export const api = {
     customKeywords: string[];
     existingReverseMap?: Record<string, string> | null;
   }) => invoke<ProbeExecutionResult>("ai_execute_probe", params),
+
+  aiPreviewTerminalCommand: (command: string, reason?: string | null) =>
+    invoke<TerminalCommandPreview>("ai_preview_terminal_command", {
+      command,
+      reason: reason ?? null,
+    }),
+
+  aiExecTerminalCommand: (params: {
+    sessionId: string;
+    command: string;
+    timeoutSecs?: number;
+    tier: ModelTier;
+    customKeywords: string[];
+    existingReverseMap?: Record<string, string> | null;
+  }) => invoke<TerminalCommandResult>("ai_exec_terminal_command", params),
+
+  aiCancelTerminalCommand: (sessionId: string) =>
+    invoke<void>("ai_cancel_terminal_command", { sessionId }),
 };
 
 export function hostToSftpTarget(h: SshHostConfig): SftpTarget {
