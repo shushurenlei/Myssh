@@ -9,6 +9,7 @@ import React, {
 import { createPortal } from "react-dom";
 import { Channel } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import {
   Terminal as TerminalIcon,
   Server,
@@ -1574,12 +1575,18 @@ export function App() {
           onOpenPalette={() => setPaletteOpen(true)}
           onOpenPublicKeys={() => setPublicKeysOpen(true)}
           onEditHost={(host) => setModalState({ open: true, mode: "edit", host })}
-          onDeleteHost={(host) => {
+          onDeleteHost={async (host) => {
             const label = host.displayName || host.aliases[0] || host.host;
             const msg = host.fromSshConfig
               ? `确定要删除服务器 ${label} 吗？（将同时从 ~/.ssh/config 中移除该配置）`
               : `确定要删除服务器 ${label} 吗？`;
-            if (window.confirm(msg)) {
+            const confirmed = await confirmDialog(msg, {
+              title: "确认删除服务器",
+              kind: "warning",
+              okLabel: "删除",
+              cancelLabel: "取消",
+            });
+            if (confirmed) {
               handleDeleteCustomHost(host.host);
               showToast(`已删除服务器 ${label}`);
             }

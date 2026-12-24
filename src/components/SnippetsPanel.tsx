@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import {
   Code2,
   Play,
@@ -117,8 +118,14 @@ export const SnippetsPanel: React.FC<SnippetsPanelProps> = ({
     setEditing(null);
   };
 
-  const handleDelete = (id: string) => {
-    if (!window.confirm("确定删除这条快捷命令吗？")) return;
+  const handleDelete = async (id: string) => {
+    const confirmed = await confirmDialog("确定删除这条快捷命令吗？", {
+      title: "确认删除",
+      kind: "warning",
+      okLabel: "删除",
+      cancelLabel: "取消",
+    });
+    if (!confirmed) return;
     onSaveSnippets(snippets.filter((s) => s.id !== id));
   };
 

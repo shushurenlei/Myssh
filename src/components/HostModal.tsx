@@ -1,5 +1,8 @@
 import React, { useState } from "react";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import {
+  confirm as confirmDialog,
+  open as openDialog,
+} from "@tauri-apps/plugin-dialog";
 import {
   X,
   Server,
@@ -479,11 +482,17 @@ export const HostModal: React.FC<HostModalProps> = ({
               {mode === "edit" && host && onDeleteCustom && (
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={async () => {
                     const msg = host.fromSshConfig
                       ? `确定要删除服务器 ${host.displayName || host.host} 吗？（将同时从 ~/.ssh/config 中移除该配置）`
                       : `确定要删除服务器 ${host.displayName || host.host} 吗？`;
-                    if (window.confirm(msg)) {
+                    const confirmed = await confirmDialog(msg, {
+                      title: "确认删除服务器",
+                      kind: "warning",
+                      okLabel: "删除",
+                      cancelLabel: "取消",
+                    });
+                    if (confirmed) {
                       onDeleteCustom(host.host);
                       onClose();
                     }
