@@ -125,7 +125,9 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
   const forceRepaintRef = useRef<(() => void) | null>(null);
   const sessionIdRef = useRef<string | null>(sessionId);
   const isDarkRef = useRef<boolean>(isDark);
+  const isActiveRef = useRef<boolean>(isActive);
   const isVisibleRef = useRef<boolean>(isVisible);
+  const wasAtBottomRef = useRef<boolean>(true);
   const hiddenBufferRef = useRef<Uint8Array[]>([]);
   const hiddenBufferBytesRef = useRef<number>(0);
   const hiddenFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -137,6 +139,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
 
   sessionIdRef.current = sessionId;
   isDarkRef.current = isDark;
+  isActiveRef.current = isActive;
   isVisibleRef.current = isVisible;
   onTerminalInputRef.current = onTerminalInput;
 
@@ -148,7 +151,21 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
 
   useEffect(() => {
     if (focusTick && focusTick > 0 && isActive) {
-      termRef.current?.focus();
+      forceRepaintRef.current?.();
+      try {
+        termRef.current?.focus();
+      } catch {
+        // Ignore transient focus errors
+      }
+      const raf = requestAnimationFrame(() => {
+        forceRepaintRef.current?.();
+        try {
+          termRef.current?.focus();
+        } catch {
+          // Ignore transient focus errors
+        }
+      });
+      return () => cancelAnimationFrame(raf);
     }
   }, [focusTick, isActive]);
 
@@ -207,7 +224,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
 
     term.open(el);
 
-    const safeFit = () => {
+    const safeFit = (forceFullRecovery = false) => {
       if (
         !el.isConnected ||
         el.clientWidth < 20 ||
@@ -218,15 +235,57 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
         return;
       }
       try {
+        const t = termRef.current;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const core = (t as any)._core;
+        const rs = core?._renderService;
+
+        if (forceFullRecovery) {
+          // Force synchronous layout in WKWebView after Portal DOM re-attach
+          void el.offsetHeight;
+          // Work around WKWebView IntersectionObserver bug where detaching and
+          // re-attaching an xterm container leaves RenderService._isPaused = true,
+          // causing all refresh() calls to be silently dropped (blank screen).
+          if (rs) {
+            rs._isPaused = false;
+            rs._pausedResizeTask?.flush?.();
+            if (t.element && typeof rs._registerIntersectionObserver === "function") {
+              try {
+                rs._registerIntersectionObserver(window, t.element);
+              } catch {
+                // Ignore internal observer re-register errors
+              }
+            }
+          }
+          core?._charSizeService?.measure?.();
+        }
+
         fitRef.current.fit();
-        if (termRef.current.rows > 0) {
-          termRef.current.refresh(0, termRef.current.rows - 1);
+
+        if (forceFullRecovery) {
+          rs?.clear?.();
+          if (t.cols > 0 && t.rows > 0) {
+            rs?.handleResize?.(t.cols, t.rows);
+          }
+          core?.viewport?.syncScrollArea?.(true);
+          if (wasAtBottomRef.current) {
+            t.scrollToBottom();
+          }
+        }
+
+        if (t.rows > 0) {
+          t.refresh(0, t.rows - 1);
         }
         const sid = sessionIdRef.current;
-        if (sid && termRef.current.cols > 0 && termRef.current.rows > 0) {
-          api
-            .resizeTerminal(sid, termRef.current.cols, termRef.current.rows)
-            .catch(() => {});
+        if (sid && t.cols > 0 && t.rows > 0) {
+          api.resizeTerminal(sid, t.cols, t.rows).catch(() => {});
+        }
+        if (forceFullRecovery && isActiveRef.current) {
+          try {
+            t.focus();
+          } catch {
+            // Ignore transient focus errors
+          }
         }
       } catch {
         // Ignore transient layout errors during split transitions
@@ -236,18 +295,24 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     termRef.current = term;
     fitRef.current = fit;
     searchRef.current = search;
-    forceRepaintRef.current = safeFit;
-    safeFit();
+    forceRepaintRef.current = () => safeFit(true);
+    safeFit(true);
+
+    const scrollDisposable = term.onScroll(() => {
+      if (!el.isConnected) return;
+      const buf = term.buffer.active;
+      wasAtBottomRef.current = buf.viewportY >= buf.baseY - 1;
+    });
 
     let attachedRaf: number | null = null;
     const onTerminalAttached = (ev: Event) => {
       const detail = (ev as CustomEvent<{ tabId?: string }>).detail;
       if (detail?.tabId !== tabId) return;
-      safeFit();
+      safeFit(true);
       if (attachedRaf !== null) cancelAnimationFrame(attachedRaf);
       attachedRaf = requestAnimationFrame(() => {
         attachedRaf = null;
-        safeFit();
+        safeFit(true);
       });
     };
     window.addEventListener("myssh-terminal-attached", onTerminalAttached);
@@ -272,7 +337,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     const resizeObserver = new ResizeObserver(() => {
       if (resizeTimer) clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => safeFit(), 60);
+      resizeTimer = setTimeout(() => safeFit(false), 60);
     });
     resizeObserver.observe(el);
 
@@ -291,6 +356,7 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       try {
         osc10Disposable.dispose();
         osc11Disposable.dispose();
+        scrollDisposable.dispose();
         dataDisposable.dispose();
         resizeObserver.disconnect();
       } catch {
@@ -608,6 +674,13 @@ const TerminalPaneInner: React.FC<TerminalPaneProps> = ({
       {/* xterm Container (Right-click: copy selection, or paste if no selection) */}
       <div
         ref={containerRef}
+        onMouseDown={() => {
+          try {
+            termRef.current?.focus();
+          } catch {
+            // Ignore focus errors
+          }
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
           const term = termRef.current;

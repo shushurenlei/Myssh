@@ -124,11 +124,13 @@ const TerminalSlot: React.FC<{
     } catch {
       // Ignore transient DOM move errors
     }
-    const raf = requestAnimationFrame(() => {
+    const notifyAttached = () => {
       window.dispatchEvent(
         new CustomEvent("myssh-terminal-attached", { detail: { tabId } })
       );
-    });
+    };
+    notifyAttached();
+    const raf = requestAnimationFrame(notifyAttached);
     return () => {
       cancelAnimationFrame(raf);
       try {
@@ -289,7 +291,11 @@ export function App() {
 
   // Recursive docking layout tree
   const [dockRoot, setDockRoot] = useState<DockNode | null>(null);
+  const dockRootRef = useRef<DockNode | null>(dockRoot);
+  dockRootRef.current = dockRoot;
   const [focusedPaneId, setFocusedPaneId] = useState<string | null>(null);
+  const focusedPaneIdRef = useRef<string | null>(focusedPaneId);
+  focusedPaneIdRef.current = focusedPaneId;
   const [lastActiveTerminalId, setLastActiveTerminalId] = useState<
     string | null
   >(null);
@@ -799,14 +805,21 @@ export function App() {
         next.delete(tid);
         return next;
       });
-      setDockRoot((prev) => {
-        const next = removeItemFromTree(prev, `term-${tid}`);
-        const first = findFirstLeaf(next);
-        setFocusedPaneId((curr) =>
-          curr && findLeafById(next, curr) ? curr : first?.id ?? null
-        );
-        return next;
-      });
+      const nextTree = removeItemFromTree(dockRootRef.current, `term-${tid}`);
+      const currPane = focusedPaneIdRef.current;
+      const validPane = currPane ? findLeafById(nextTree, currPane) : null;
+      const targetPane = validPane ?? findFirstLeaf(nextTree);
+      setDockRoot(nextTree);
+      setFocusedPaneId(targetPane?.id ?? null);
+      const nextActiveItem =
+        targetPane?.items.find((i) => i.id === targetPane.activeItemId) ??
+        targetPane?.items[0];
+      setLastActiveTerminalId(
+        nextActiveItem?.kind === "terminal" ? nextActiveItem.tabId : null
+      );
+      if (targetPane) {
+        setFocusTerminalTick((n) => n + 1);
+      }
     }).then((fn) => {
       unlistenExit = fn;
     });
@@ -1051,29 +1064,37 @@ export function App() {
 
   const handleCloseDockItem = useCallback(
     (item: DockItem) => {
-      setDockRoot((prev) => {
-        let next = removeItemFromTree(prev, item.id);
-        if (item.kind === "terminal") {
-          // Also close any SFTP panel bound to this terminal tab
-          next = removeItemFromTree(next, `sftp-${item.tabId}`);
-        }
-        const first = findFirstLeaf(next);
-        setFocusedPaneId((curr) =>
-          curr && findLeafById(next, curr) ? curr : first?.id ?? null
-        );
-        return next;
-      });
+      let nextTree = removeItemFromTree(dockRootRef.current, item.id);
+      if (item.kind === "terminal") {
+        // Also close any SFTP panel bound to this terminal tab
+        nextTree = removeItemFromTree(nextTree, `sftp-${item.tabId}`);
+      }
+      const currPane = focusedPaneIdRef.current;
+      const validPane = currPane ? findLeafById(nextTree, currPane) : null;
+      const targetPane = validPane ?? findFirstLeaf(nextTree);
+
+      setDockRoot(nextTree);
+      setFocusedPaneId(targetPane?.id ?? null);
+      const nextActiveItem =
+        targetPane?.items.find((i) => i.id === targetPane.activeItemId) ??
+        targetPane?.items[0];
+      setLastActiveTerminalId(
+        nextActiveItem?.kind === "terminal" ? nextActiveItem.tabId : null
+      );
+      if (targetPane) {
+        setFocusTerminalTick((n) => n + 1);
+      }
 
       if (item.kind === "terminal") {
         clearTabOutputChannel(item.tabId);
-        const target = tabs.find((t) => t.id === item.tabId);
+        const target = tabsRef.current.find((t) => t.id === item.tabId);
         if (target?.sessionId) {
           api.closeTerminalSession(target.sessionId).catch(() => {});
         }
         setTabs((prev) => prev.filter((t) => t.id !== item.tabId));
       }
     },
-    [tabs]
+    [clearTabOutputChannel]
   );
 
   const handleToggleSftp = useCallback((_tabId: string) => {

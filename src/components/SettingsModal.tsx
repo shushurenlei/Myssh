@@ -53,9 +53,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [mcpBusy, setMcpBusy] = useState(false);
   const [mcpError, setMcpError] = useState<string | null>(null);
   const [showMcpToken, setShowMcpToken] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<"token" | "claude" | "codex" | null>(
-    null
-  );
+  const [copiedKey, setCopiedKey] = useState<
+    "token" | "claude" | "codex" | "agy" | null
+  >(null);
 
   useEffect(() => {
     api
@@ -68,7 +68,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       .catch((err) => setMcpError(String(err)));
   }, []);
 
-  const markCopied = (key: "token" | "claude" | "codex", toastText: string) => {
+  const markCopied = (
+    key: "token" | "claude" | "codex" | "agy",
+    toastText: string
+  ) => {
     setCopiedKey(key);
     onNotify?.(toastText);
     setTimeout(() => {
@@ -142,7 +145,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleCopyText = async (
-    key: "token" | "claude" | "codex",
+    key: "token" | "claude" | "codex" | "agy",
     text: string,
     toastText: string
   ) => {
@@ -447,8 +450,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       onClick={() =>
                         handleCopyText(
                           "claude",
-                          `claude mcp add --transport http myssh http://127.0.0.1:${mcpStatus.config.port}/mcp --header "Authorization: Bearer ${mcpStatus.config.token}"`,
-                          "已复制 Claude Code 接入命令"
+                          `claude mcp add --scope user --transport http myssh http://127.0.0.1:${mcpStatus.config.port}/mcp --header "Authorization: Bearer ${mcpStatus.config.token}"`,
+                          "已复制 Claude Code 全局接入命令"
                         )
                       }
                       className="btn-press inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg bg-white dark:bg-[#161C29] hover:bg-blue-50 dark:hover:bg-blue-500/15 border border-[#CBD5E1] dark:border-[#253046] hover:border-blue-400/70 text-[10px] font-medium text-slate-700 dark:text-slate-200"
@@ -477,6 +480,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <Copy className="w-3 h-3 text-violet-600 dark:text-violet-400 shrink-0" />
                       )}
                       <span className="truncate">复制 Codex 配置</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopyText(
+                          "agy",
+                          JSON.stringify(
+                            {
+                              myssh: {
+                                url: `http://127.0.0.1:${mcpStatus.config.port}/mcp`,
+                                headers: {
+                                  Authorization: `Bearer ${mcpStatus.config.token}`,
+                                },
+                              },
+                            },
+                            null,
+                            2
+                          ),
+                          "已复制 Antigravity ~/.gemini/config/mcp_config.json 配置"
+                        )
+                      }
+                      className="col-span-2 btn-press inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg bg-white dark:bg-[#161C29] hover:bg-blue-50 dark:hover:bg-blue-500/15 border border-[#CBD5E1] dark:border-[#253046] hover:border-blue-400/70 text-[10px] font-medium text-slate-700 dark:text-slate-200"
+                    >
+                      {copiedKey === "agy" ? (
+                        <Check className="w-3 h-3 text-emerald-500 shrink-0" />
+                      ) : (
+                        <Copy className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      )}
+                      <span className="truncate">复制 Antigravity 配置</span>
                     </button>
                   </div>
                 )}
