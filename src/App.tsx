@@ -30,6 +30,9 @@ import type {
   McpActivityEvent,
   McpApprovalRequest,
   McpApprovalStatusEvent,
+  McpFocusTerminalEvent,
+  McpOpenTerminalRequest,
+  McpOpenTerminalStatusEvent,
   McpTerminalSnapshot,
   SshHostConfig,
   TerminalCommandPreview,
@@ -68,6 +71,7 @@ import { AiPanel } from "./components/AiPanel";
 import {
   McpApprovalOverlay,
   type McpApprovalItem,
+  type McpOpenTerminalApprovalItem,
 } from "./components/McpApprovalOverlay";
 import { useAppUpdater } from "./hooks/useAppUpdater";
 
@@ -275,6 +279,14 @@ export function App() {
   const mcpApprovalsRef = useRef<McpApprovalItem[]>(mcpApprovals);
   mcpApprovalsRef.current = mcpApprovals;
 
+  // Pending local MCP open-terminal connection approval cards
+  const [mcpOpenApprovals, setMcpOpenApprovals] = useState<
+    McpOpenTerminalApprovalItem[]
+  >([]);
+  const mcpOpenApprovalsRef =
+    useRef<McpOpenTerminalApprovalItem[]>(mcpOpenApprovals);
+  mcpOpenApprovalsRef.current = mcpOpenApprovals;
+
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
     setTimeout(() => {
@@ -283,6 +295,8 @@ export function App() {
   }, []);
 
   const [hosts, setHosts] = useState<SshHostConfig[]>([]);
+  const hostsRef = useRef<SshHostConfig[]>(hosts);
+  hostsRef.current = hosts;
   const [refreshing, setRefreshing] = useState(false);
   const [snippets, setSnippets] = useState<CommandSnippet[]>([]);
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
@@ -552,6 +566,9 @@ export function App() {
       encoding: t.effectiveEncoding,
       status: t.status,
       isActive: t.id === activeId,
+      hostKey: t.isLocal ? null : t.host.host,
+      hostName: t.isLocal ? null : t.host.hostName,
+      user: t.isLocal ? "local" : t.host.user,
     }));
     const timer = setTimeout(() => {
       api.mcpSyncTerminals(snapshots).catch(() => {});
@@ -852,8 +869,13 @@ export function App() {
     };
   }, []);
 
+  const effectiveDarkRef = useRef(effectiveDark);
+  effectiveDarkRef.current = effectiveDark;
+
   const openLocalTerminal = useCallback(
-    async (targetPaneId?: string) => {
+    async (
+      targetPaneId?: string
+    ): Promise<{ tabId: string; sessionId: string } | null> => {
       const tabId = crypto.randomUUID();
       const newTab: TerminalTab = {
         id: tabId,
@@ -870,11 +892,15 @@ export function App() {
       setTabs((prev) => [...prev, newTab]);
       setLastActiveTerminalId(tabId);
       setDockRoot((prev) => {
-        const res = addItemToPane(prev, targetPaneId ?? focusedPaneId, {
-          id: `term-${tabId}`,
-          kind: "terminal",
-          tabId,
-        });
+        const res = addItemToPane(
+          prev,
+          targetPaneId ?? focusedPaneIdRef.current,
+          {
+            id: `term-${tabId}`,
+            kind: "terminal",
+            tabId,
+          }
+        );
         setFocusedPaneId(res.paneId);
         return res.tree;
       });
@@ -884,7 +910,7 @@ export function App() {
         const sessionId = await api.openLocalTerminalSession(
           120,
           34,
-          effectiveDark,
+          effectiveDarkRef.current,
           onOutput
         );
         setTabs((prev) =>
@@ -892,6 +918,7 @@ export function App() {
             t.id === tabId ? { ...t, sessionId, status: "connected" } : t
           )
         );
+        return { tabId, sessionId };
       } catch (err) {
         setTabs((prev) =>
           prev.map((t) =>
@@ -900,9 +927,10 @@ export function App() {
               : t
           )
         );
+        return null;
       }
     },
-    [effectiveDark, focusedPaneId]
+    [createTabOutputChannel]
   );
 
   // Global shortcuts: Cmd+B toggle sidebar, Cmd+Shift+B broadcast bar, Cmd+T local terminal, Cmd+K quick palette
@@ -932,7 +960,9 @@ export function App() {
   ]);
 
   const connectHost = useCallback(
-    async (host: SshHostConfig) => {
+    async (
+      host: SshHostConfig
+    ): Promise<{ tabId: string; sessionId: string } | null> => {
       const tabId = crypto.randomUUID();
       const initialEffective: EffectiveEncoding =
         host.encoding === "gbk" ? "gbk" : "utf8";
@@ -951,7 +981,7 @@ export function App() {
       setTabs((prev) => [...prev, newTab]);
       setLastActiveTerminalId(tabId);
       setDockRoot((prev) => {
-        const res = addItemToPane(prev, focusedPaneId, {
+        const res = addItemToPane(prev, focusedPaneIdRef.current, {
           id: `term-${tabId}`,
           kind: "terminal",
           tabId,
@@ -973,7 +1003,7 @@ export function App() {
           encoding: host.encoding,
           cols: 120,
           rows: 34,
-          isDark: effectiveDark,
+          isDark: effectiveDarkRef.current,
           onOutput,
         });
 
@@ -982,6 +1012,7 @@ export function App() {
             t.id === tabId ? { ...t, sessionId, status: "connected" } : t
           )
         );
+        return { tabId, sessionId };
       } catch (err) {
         setTabs((prev) =>
           prev.map((t) =>
@@ -990,13 +1021,158 @@ export function App() {
               : t
           )
         );
+        return null;
       }
     },
-    [effectiveDark, focusedPaneId]
+    [createTabOutputChannel]
   );
 
-  const effectiveDarkRef = useRef(effectiveDark);
-  effectiveDarkRef.current = effectiveDark;
+  const executeMcpOpenTerminal = useCallback(
+    async (req: McpOpenTerminalRequest, isAuto: boolean) => {
+      try {
+        let result: { tabId: string; sessionId: string } | null = null;
+        if (req.isLocal) {
+          result = await openLocalTerminal();
+        } else {
+          let targetHost = hostsRef.current.find((h) => h.host === req.hostKey);
+          if (!targetHost) {
+            const latest = await api.listSshHosts();
+            setHosts(latest);
+            targetHost = latest.find((h) => h.host === req.hostKey);
+          }
+          if (!targetHost) {
+            await api.mcpCompleteOpenTerminal(
+              req.requestId,
+              true,
+              null,
+              null,
+              `未在 MySSH 主机列表中找到配置: ${req.hostKey ?? req.displayName}`
+            );
+            return;
+          }
+          result = await connectHost(targetHost);
+        }
+
+        if (!result) {
+          await api.mcpCompleteOpenTerminal(
+            req.requestId,
+            true,
+            null,
+            null,
+            `打开终端「${req.displayName}」失败，请检查 SSH 连接或终端报错`
+          );
+          return;
+        }
+
+        // Wait briefly (~600ms) for initial prompt/session handshake and terminal sync to stabilize
+        await new Promise((resolve) => setTimeout(resolve, 600));
+
+        await api.mcpCompleteOpenTerminal(
+          req.requestId,
+          true,
+          result.tabId,
+          result.sessionId,
+          null
+        );
+        showToast(
+          isAuto
+            ? `MCP 已自动连接 ${req.displayName}`
+            : `已为 MCP 打开终端 ${req.displayName}`
+        );
+      } catch (err) {
+        await api
+          .mcpCompleteOpenTerminal(req.requestId, true, null, null, String(err))
+          .catch(() => {});
+      }
+    },
+    [connectHost, openLocalTerminal, showToast]
+  );
+
+  const handleApproveMcpOpenTerminal = useCallback(
+    async (requestId: string) => {
+      const item = mcpOpenApprovalsRef.current.find(
+        (it) => it.request.requestId === requestId
+      );
+      if (!item || item.connecting) return;
+
+      setMcpOpenApprovals((prev) =>
+        prev.map((it) =>
+          it.request.requestId === requestId ? { ...it, connecting: true } : it
+        )
+      );
+
+      await executeMcpOpenTerminal(item.request, false);
+
+      setMcpOpenApprovals((prev) =>
+        prev.filter((it) => it.request.requestId !== requestId)
+      );
+    },
+    [executeMcpOpenTerminal]
+  );
+
+  const handleRejectMcpOpenTerminal = useCallback(
+    async (requestId: string) => {
+      setMcpOpenApprovals((prev) =>
+        prev.filter((it) => it.request.requestId !== requestId)
+      );
+      try {
+        await api.mcpCompleteOpenTerminal(requestId, false, null, null, null);
+        showToast("已拒绝 MCP 打开终端请求");
+      } catch (err) {
+        showToast(String(err));
+      }
+    },
+    [showToast]
+  );
+
+  // Listen to MCP focus-terminal & open-terminal requests
+  useEffect(() => {
+    let unlistenFocus: (() => void) | null = null;
+    let unlistenOpenReq: (() => void) | null = null;
+    let unlistenOpenStatus: (() => void) | null = null;
+
+    listen<McpFocusTerminalEvent>("mcp-focus-terminal", (event) => {
+      if (event.payload.tabId) {
+        activateTerminalTab(event.payload.tabId);
+      }
+    }).then((fn) => {
+      unlistenFocus = fn;
+    });
+
+    listen<McpOpenTerminalRequest>("mcp-open-terminal-request", (event) => {
+      const req = event.payload;
+      if (req.autoApprove) {
+        void executeMcpOpenTerminal(req, true);
+        return;
+      }
+      setMcpOpenApprovals((prev) => {
+        if (prev.some((it) => it.request.requestId === req.requestId)) {
+          return prev;
+        }
+        return [...prev, { request: req, connecting: false }];
+      });
+    }).then((fn) => {
+      unlistenOpenReq = fn;
+    });
+
+    listen<McpOpenTerminalStatusEvent>("mcp-open-terminal-status", (event) => {
+      const st = event.payload;
+      setMcpOpenApprovals((prev) =>
+        prev.filter((it) => it.request.requestId !== st.requestId)
+      );
+      if (st.message) {
+        showToast(st.message);
+      }
+    }).then((fn) => {
+      unlistenOpenStatus = fn;
+    });
+
+    return () => {
+      if (unlistenFocus) unlistenFocus();
+      if (unlistenOpenReq) unlistenOpenReq();
+      if (unlistenOpenStatus) unlistenOpenStatus();
+    };
+  }, [activateTerminalTab, executeMcpOpenTerminal, showToast]);
 
   const broadcastStateRef = useRef({
     open: broadcastOpen,
@@ -1847,10 +2023,11 @@ export function App() {
         />
       )}
 
-      {/* Bottom-right non-blocking MCP Command Approval Floating Overlay */}
-      {mcpApprovals.length > 0 && (
+      {/* Bottom-right non-blocking MCP Command & Open-Terminal Approval Floating Overlay */}
+      {(mcpApprovals.length > 0 || mcpOpenApprovals.length > 0) && (
         <McpApprovalOverlay
           items={mcpApprovals}
+          openRequests={mcpOpenApprovals}
           activeTabId={activeTerminalTab?.id ?? null}
           getTerminalRecentLines={getTerminalRecentLinesForMcp}
           onFocusTerminal={activateTerminalTab}
@@ -1858,6 +2035,8 @@ export function App() {
           onUpdatePreview={handleUpdateMcpPreview}
           onApprove={handleApproveMcpApproval}
           onReject={handleRejectMcpApproval}
+          onApproveOpenTerminal={handleApproveMcpOpenTerminal}
+          onRejectOpenTerminal={handleRejectMcpOpenTerminal}
           onNotify={showToast}
         />
       )}

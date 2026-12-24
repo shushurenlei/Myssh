@@ -208,8 +208,18 @@ export const api = {
 
   mcpGetStatus: () => invoke<McpStatus>("mcp_get_status"),
 
-  mcpUpdateConfig: (enabled: boolean, port: number) =>
-    invoke<McpStatus>("mcp_update_config", { enabled, port }),
+  mcpUpdateConfig: (
+    enabled: boolean,
+    port: number,
+    maskIps?: boolean,
+    autoOpenConfiguredHost?: boolean
+  ) =>
+    invoke<McpStatus>("mcp_update_config", {
+      enabled,
+      port,
+      maskIps: maskIps ?? null,
+      autoOpenConfiguredHost: autoOpenConfiguredHost ?? null,
+    }),
 
   mcpRegenerateToken: () => invoke<McpStatus>("mcp_regenerate_token"),
 
@@ -225,6 +235,21 @@ export const api = {
       requestId,
       approved,
       editedCommand: editedCommand ?? null,
+    }),
+
+  mcpCompleteOpenTerminal: (
+    requestId: string,
+    approved: boolean,
+    tabId?: string | null,
+    sessionId?: string | null,
+    error?: string | null
+  ) =>
+    invoke<void>("mcp_complete_open_terminal", {
+      requestId,
+      approved,
+      tabId: tabId ?? null,
+      sessionId: sessionId ?? null,
+      error: error ?? null,
     }),
 
   mcpPreviewCommand: (command: string, reason?: string | null) =>

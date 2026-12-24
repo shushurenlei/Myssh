@@ -188,6 +188,8 @@ export interface McpConfig {
   enabled: boolean;
   port: number;
   token: string;
+  maskIps: boolean;
+  autoOpenConfiguredHost: boolean;
 }
 
 export interface McpStatus {
@@ -206,6 +208,9 @@ export interface McpTerminalSnapshot {
   encoding: string;
   status: string;
   isActive: boolean;
+  hostKey?: string | null;
+  hostName?: string | null;
+  user?: string | null;
 }
 
 export interface McpApprovalRequest {
@@ -232,4 +237,25 @@ export interface McpActivityEvent {
   kind: "read" | "blocked" | "info";
   message: string;
   terminalLabel?: string | null;
+}
+
+export interface McpOpenTerminalRequest {
+  requestId: string;
+  hostKey?: string | null;
+  hostName?: string | null;
+  user?: string | null;
+  port?: number | null;
+  displayName: string;
+  isLocal: boolean;
+  autoApprove: boolean;
+}
+
+export interface McpOpenTerminalStatusEvent {
+  requestId: string;
+  status: "timeout" | "cancelled";
+  message?: string | null;
+}
+
+export interface McpFocusTerminalEvent {
+  tabId: string;
 }

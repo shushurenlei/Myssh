@@ -565,11 +565,15 @@ async fn mcp_update_config(
     state: State<'_, AppState>,
     enabled: bool,
     port: u16,
+    mask_ips: Option<bool>,
+    auto_open_configured_host: Option<bool>,
 ) -> Result<McpStatus, String> {
     let mcp = Arc::clone(&state.mcp);
-    tauri::async_runtime::spawn_blocking(move || mcp.update_config(enabled, port))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        mcp.update_config(enabled, port, mask_ips, auto_open_configured_host)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -595,6 +599,20 @@ fn mcp_respond_approval(
     state
         .mcp
         .respond_approval(&request_id, approved, edited_command)
+}
+
+#[tauri::command]
+fn mcp_complete_open_terminal(
+    state: State<'_, AppState>,
+    request_id: String,
+    approved: bool,
+    tab_id: Option<String>,
+    session_id: Option<String>,
+    error: Option<String>,
+) -> Result<(), String> {
+    state
+        .mcp
+        .complete_open_terminal(&request_id, approved, tab_id, session_id, error)
 }
 
 #[tauri::command]
@@ -664,6 +682,7 @@ pub fn run() {
             mcp_regenerate_token,
             mcp_sync_terminals,
             mcp_respond_approval,
+            mcp_complete_open_terminal,
             mcp_preview_command,
         ])
         .build(tauri::generate_context!())

@@ -94,7 +94,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setMcpBusy(true);
     setMcpError(null);
     try {
-      const updated = await api.mcpUpdateConfig(nextEnabled, port);
+      const updated = await api.mcpUpdateConfig(
+        nextEnabled,
+        port,
+        mcpStatus?.config.maskIps,
+        mcpStatus?.config.autoOpenConfiguredHost
+      );
       setMcpStatus(updated);
       setMcpPortInput(String(updated.config.port));
       setMcpError(updated.lastError ?? null);
@@ -117,11 +122,66 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setMcpBusy(true);
     setMcpError(null);
     try {
-      const updated = await api.mcpUpdateConfig(mcpStatus.config.enabled, port);
+      const updated = await api.mcpUpdateConfig(
+        mcpStatus.config.enabled,
+        port,
+        mcpStatus.config.maskIps,
+        mcpStatus.config.autoOpenConfiguredHost
+      );
       setMcpStatus(updated);
       setMcpPortInput(String(updated.config.port));
       setMcpError(updated.lastError ?? null);
       onNotify?.(`MCP 端口已更新为 ${updated.config.port}`);
+    } catch (err) {
+      setMcpError(String(err));
+    } finally {
+      setMcpBusy(false);
+    }
+  };
+
+  const handleUpdateMcpMaskIps = async (nextMaskIps: boolean) => {
+    if (!mcpStatus || mcpStatus.config.maskIps === nextMaskIps) return;
+    setMcpBusy(true);
+    setMcpError(null);
+    try {
+      const updated = await api.mcpUpdateConfig(
+        mcpStatus.config.enabled,
+        mcpStatus.config.port,
+        nextMaskIps,
+        mcpStatus.config.autoOpenConfiguredHost
+      );
+      setMcpStatus(updated);
+      setMcpError(updated.lastError ?? null);
+      onNotify?.(
+        nextMaskIps
+          ? "MCP 已切换为严格脱敏（隐藏 IPv4）"
+          : "MCP 已切换为凭据脱敏（保留 IPv4）"
+      );
+    } catch (err) {
+      setMcpError(String(err));
+    } finally {
+      setMcpBusy(false);
+    }
+  };
+
+  const handleToggleMcpAutoOpen = async (nextAutoOpen: boolean) => {
+    if (!mcpStatus) return;
+    setMcpBusy(true);
+    setMcpError(null);
+    try {
+      const updated = await api.mcpUpdateConfig(
+        mcpStatus.config.enabled,
+        mcpStatus.config.port,
+        mcpStatus.config.maskIps,
+        nextAutoOpen
+      );
+      setMcpStatus(updated);
+      setMcpError(updated.lastError ?? null);
+      onNotify?.(
+        nextAutoOpen
+          ? "已允许 MCP 自动打开已配置主机终端"
+          : "已改为由人工确认后打开 MCP 主机终端"
+      );
     } catch (err) {
       setMcpError(String(err));
     } finally {
@@ -329,7 +389,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   )}
                 </div>
                 <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  兼容 Claude Code / Codex，仅监听本机且强制审批与公网级脱敏
+                  兼容 Claude Code / Codex，仅监听本机且强制审批与凭据脱敏
                 </div>
               </div>
 
@@ -442,6 +502,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {showMcpToken ? mcpStatus.config.token : maskedToken}
                   </div>
                 </div>
+
+                {/* Redaction level */}
+                <div className="space-y-1 pt-1 border-t border-slate-200/70 dark:border-[#222C3E]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                      脱敏级别
+                    </span>
+                    <span className="text-[10px] text-slate-400 dark:text-slate-500">
+                      密码/Token/私钥/手机号始终脱敏
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={mcpBusy}
+                      onClick={() => handleUpdateMcpMaskIps(false)}
+                      className={`px-2 py-1.5 rounded-lg border text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                        !mcpStatus.config.maskIps
+                          ? "bg-[#EFF6FF] dark:bg-blue-500/15 border-blue-500 text-[#1D4ED8] dark:text-blue-300"
+                          : "bg-white dark:bg-[#131924] border-[#CBD5E1] dark:border-[#253046] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B2436]"
+                      }`}
+                    >
+                      凭据脱敏（保留 IP）
+                    </button>
+                    <button
+                      type="button"
+                      disabled={mcpBusy}
+                      onClick={() => handleUpdateMcpMaskIps(true)}
+                      className={`px-2 py-1.5 rounded-lg border text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                        mcpStatus.config.maskIps
+                          ? "bg-[#EFF6FF] dark:bg-blue-500/15 border-blue-500 text-[#1D4ED8] dark:text-blue-300"
+                          : "bg-white dark:bg-[#131924] border-[#CBD5E1] dark:border-[#253046] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1B2436]"
+                      }`}
+                    >
+                      严格脱敏（隐藏 IP）
+                    </button>
+                  </div>
+                </div>
+
+                {/* Auto-open configured host */}
+                <label className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70 dark:border-[#222C3E] text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                  <div>
+                    <div className="text-[11px] font-medium">
+                      允许 MCP 自动打开已配置主机终端
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      关闭时每次新开连接均弹出右下角确认卡
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    disabled={mcpBusy}
+                    checked={mcpStatus.config.autoOpenConfiguredHost}
+                    onChange={(e) => handleToggleMcpAutoOpen(e.target.checked)}
+                    className="rounded border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-sky-600 shrink-0"
+                  />
+                </label>
 
                 {mcpStatus.config.enabled && (
                   <div className="grid grid-cols-2 gap-1.5 pt-0.5">

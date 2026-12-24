@@ -2,6 +2,7 @@ use crate::ai_assistant::{
     self, CommandRiskLevel, ModelTier, TerminalCommandPreview,
 };
 use crate::pty_manager::PtyManager;
+use crate::ssh_config::{EncodingPreference, SshHostConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -15,7 +16,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 pub const DEFAULT_MCP_PORT: u16 = 31942;
@@ -23,6 +24,7 @@ const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+const OPEN_TERMINAL_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +32,10 @@ pub struct McpConfig {
     pub enabled: bool,
     pub port: u16,
     pub token: String,
+    #[serde(default)]
+    pub mask_ips: bool,
+    #[serde(default)]
+    pub auto_open_configured_host: bool,
 }
 
 impl Default for McpConfig {
@@ -38,6 +44,8 @@ impl Default for McpConfig {
             enabled: false,
             port: DEFAULT_MCP_PORT,
             token: generate_token(),
+            mask_ips: false,
+            auto_open_configured_host: false,
         }
     }
 }
@@ -62,6 +70,12 @@ pub struct TerminalSnapshot {
     pub encoding: String,
     pub status: String,
     pub is_active: bool,
+    #[serde(default)]
+    pub host_key: Option<String>,
+    #[serde(default)]
+    pub host_name: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,10 +110,45 @@ pub struct McpActivityEvent {
     pub terminal_label: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpFocusTerminalEvent {
+    pub tab_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOpenTerminalRequestEvent {
+    pub request_id: String,
+    pub host_key: Option<String>,
+    pub host_name: Option<String>,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub display_name: String,
+    pub is_local: bool,
+    pub auto_approve: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOpenTerminalStatusEvent {
+    pub request_id: String,
+    pub status: String,
+    pub message: Option<String>,
+}
+
 #[derive(Debug)]
 struct McpApprovalDecision {
     approved: bool,
     edited_command: Option<String>,
+}
+
+#[derive(Debug)]
+struct McpOpenTerminalOutcome {
+    approved: bool,
+    tab_id: Option<String>,
+    session_id: Option<String>,
+    error: Option<String>,
 }
 
 struct RunningServer {
@@ -116,7 +165,10 @@ struct SharedState {
     terminals: Mutex<Vec<TerminalSnapshot>>,
     reverse_map: Mutex<HashMap<String, String>>,
     pending_approvals: Mutex<HashMap<String, mpsc::Sender<McpApprovalDecision>>>,
+    pending_open_requests: Mutex<HashMap<String, mpsc::Sender<McpOpenTerminalOutcome>>>,
     persist_to_disk: bool,
+    #[cfg(test)]
+    test_hosts: Mutex<Option<Vec<SshHostConfig>>>,
 }
 
 pub struct McpServerManager {
@@ -180,6 +232,30 @@ impl SharedState {
         }
     }
 
+    fn bring_main_window_to_front(&self) {
+        if let Ok(guard) = self.app_handle.lock() {
+            if let Some(app) = guard.as_ref() {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                } else if let Some(win) = app.webview_windows().values().next() {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }
+        }
+    }
+
+    fn effective_redaction_tier(&self) -> ModelTier {
+        if self.config.lock().unwrap().mask_ips {
+            ModelTier::Public
+        } else {
+            ModelTier::Internal
+        }
+    }
+
     fn custom_keywords(&self) -> Vec<String> {
         if self.persist_to_disk {
             ai_assistant::load_ai_config().custom_keywords
@@ -188,15 +264,42 @@ impl SharedState {
         }
     }
 
-    fn redact_public(&self, text: &str) -> ai_assistant::RedactionResult {
+    fn load_hosts(&self) -> Result<Vec<SshHostConfig>, String> {
+        #[cfg(test)]
+        if let Some(override_hosts) = self.test_hosts.lock().unwrap().clone() {
+            return Ok(override_hosts);
+        }
+        crate::ssh_config::load_all_hosts()
+    }
+
+    fn redact_for_mcp(&self, text: &str) -> ai_assistant::RedactionResult {
+        let tier = self.effective_redaction_tier();
         let keywords = self.custom_keywords();
         let existing = self.reverse_map.lock().unwrap().clone();
-        let res = ai_assistant::redact_text(text, &ModelTier::Public, &keywords, Some(&existing));
-        let mut map = self.reverse_map.lock().unwrap();
-        for (k, v) in &res.reverse_map {
-            map.insert(k.clone(), v.clone());
+        let res = ai_assistant::redact_text(text, &tier, &keywords, Some(&existing));
+        if tier == ModelTier::Public {
+            let mut map = self.reverse_map.lock().unwrap();
+            for (k, v) in &res.reverse_map {
+                map.insert(k.clone(), v.clone());
+            }
         }
         res
+    }
+
+    fn restore_ip_placeholders(&self, text: &str) -> String {
+        let map = self.reverse_map.lock().unwrap();
+        if map.is_empty() || !text.contains("<IP_") {
+            return text.to_string();
+        }
+        let mut out = text.to_string();
+        let mut pairs: Vec<(&String, &String)> = map.iter().collect();
+        pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        for (placeholder, orig) in pairs {
+            if out.contains(placeholder.as_str()) {
+                out = out.replace(placeholder.as_str(), orig.as_str());
+            }
+        }
+        out
     }
 
     fn resolve_terminal(&self, tab_id: Option<&str>) -> Result<TerminalSnapshot, String> {
@@ -244,6 +347,24 @@ impl SharedState {
             );
         }
     }
+
+    fn cancel_all_pending_open_requests(&self) {
+        let pending: Vec<(String, mpsc::Sender<McpOpenTerminalOutcome>)> = {
+            let mut map = self.pending_open_requests.lock().unwrap();
+            map.drain().collect()
+        };
+        for (req_id, tx) in pending {
+            drop(tx);
+            self.emit_event(
+                "mcp-open-terminal-status",
+                McpOpenTerminalStatusEvent {
+                    request_id: req_id,
+                    status: "cancelled".to_string(),
+                    message: Some("MCP 服务已停止，等待中的打开终端请求已取消".to_string()),
+                },
+            );
+        }
+    }
 }
 
 impl McpServerManager {
@@ -258,7 +379,10 @@ impl McpServerManager {
                 terminals: Mutex::new(Vec::new()),
                 reverse_map: Mutex::new(HashMap::new()),
                 pending_approvals: Mutex::new(HashMap::new()),
+                pending_open_requests: Mutex::new(HashMap::new()),
                 persist_to_disk: true,
+                #[cfg(test)]
+                test_hosts: Mutex::new(None),
             }),
             server: Mutex::new(None),
         }
@@ -288,25 +412,47 @@ impl McpServerManager {
         }
     }
 
-    pub fn update_config(&self, enabled: bool, port: u16) -> Result<McpStatus, String> {
+    pub fn update_config(
+        &self,
+        enabled: bool,
+        port: u16,
+        mask_ips: Option<bool>,
+        auto_open_configured_host: Option<bool>,
+    ) -> Result<McpStatus, String> {
         if port < 1024 {
             return Err("端口需在 1024 ~ 65535 之间".to_string());
         }
 
-        let updated = {
+        let (old_enabled, old_port, updated) = {
             let mut cfg = self.shared.config.lock().unwrap();
+            let prev_enabled = cfg.enabled;
+            let prev_port = cfg.port;
             cfg.enabled = enabled;
             cfg.port = port;
-            cfg.clone()
+            if let Some(m) = mask_ips {
+                cfg.mask_ips = m;
+            }
+            if let Some(auto_open) = auto_open_configured_host {
+                cfg.auto_open_configured_host = auto_open;
+            }
+            (prev_enabled, prev_port, cfg.clone())
         };
         if self.shared.persist_to_disk {
             save_mcp_config(&updated)?;
         }
 
-        self.stop_listener(!enabled);
-        *self.shared.last_error.lock().unwrap() = None;
-
-        if enabled {
+        let is_running = self.server.lock().unwrap().is_some();
+        if !enabled {
+            if is_running || old_enabled {
+                self.stop_listener(true);
+            }
+            *self.shared.last_error.lock().unwrap() = None;
+        } else if !is_running {
+            *self.shared.last_error.lock().unwrap() = None;
+            let _ = self.start_listener();
+        } else if old_port != port {
+            self.stop_listener(false);
+            *self.shared.last_error.lock().unwrap() = None;
             let _ = self.start_listener();
         }
 
@@ -356,6 +502,30 @@ impl McpServerManager {
             edited_command,
         })
         .map_err(|_| "该审批请求已结束".to_string())
+    }
+
+    pub fn complete_open_terminal(
+        &self,
+        request_id: &str,
+        approved: bool,
+        tab_id: Option<String>,
+        session_id: Option<String>,
+        error: Option<String>,
+    ) -> Result<(), String> {
+        let tx = self
+            .shared
+            .pending_open_requests
+            .lock()
+            .unwrap()
+            .remove(request_id)
+            .ok_or_else(|| "该连接请求已过期或已处理".to_string())?;
+        tx.send(McpOpenTerminalOutcome {
+            approved,
+            tab_id,
+            session_id,
+            error,
+        })
+        .map_err(|_| "该连接请求已结束".to_string())
     }
 
     pub fn shutdown(&self) {
@@ -439,6 +609,7 @@ impl McpServerManager {
         }
         if cancel_approvals {
             self.shared.cancel_all_pending_approvals();
+            self.shared.cancel_all_pending_open_requests();
         }
     }
 }
@@ -832,7 +1003,7 @@ fn handle_tools_list(id: &Value) -> Value {
             "tools": [
                 {
                     "name": "list_terminals",
-                    "description": "列出 MySSH 当前打开的终端列表（含活跃状态、编码、工作目录；标签与路径中的 IP/敏感信息已按公网级别脱敏）。",
+                    "description": "列出 MySSH 当前打开的终端列表（含活跃状态、编码、工作目录、主机与账号信息；按当前 MCP 脱敏级别脱敏）。",
                     "inputSchema": {
                         "type": "object",
                         "properties": {},
@@ -840,14 +1011,50 @@ fn handle_tools_list(id: &Value) -> Value {
                     }
                 },
                 {
+                    "name": "list_hosts",
+                    "description": "列出 MySSH 已配置的 SSH 主机清单（来自 ~/.ssh/config 与自定义主机），支持模糊筛选。仅返回非敏感元信息，绝不暴露私钥路径。",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "可选，模糊过滤关键词（按 host、host_name、display_name、group、notes、user 过滤）"
+                            }
+                        },
+                        "required": []
+                    }
+                },
+                {
+                    "name": "open_terminal",
+                    "description": "在 MySSH 中打开或复用指定终端连接（严格白名单：仅允许连接已在 MySSH 配置的主机或本机终端 \"local\"）。默认复用已连接的匹配终端；需要新开连接时，根据设置弹出确认卡或自动打开，返回可直接用于 run_terminal_command / read_terminal 的 tab_id。",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "host": {
+                                "type": "string",
+                                "description": "必填：支持主机 IP、SSH config Host 别名、display_name，或 \"local\" / \"本机终端\""
+                            },
+                            "user": {
+                                "type": "string",
+                                "description": "可选：当同一 IP 有多个账号配置（如 root 与 apps）时用于精确匹配"
+                            },
+                            "reuse_existing": {
+                                "type": "boolean",
+                                "description": "可选，默认 true：若 MySSH 已有匹配的已连接终端，直接切换焦点并复用其 tab_id"
+                            }
+                        },
+                        "required": ["host"]
+                    }
+                },
+                {
                     "name": "read_terminal",
-                    "description": "读取 MySSH 指定终端（默认当前活跃终端）最近 N 行输出（1~200 行，默认 100 行）。输出强制经过公网级脱敏（密钥/密码/Token/PII 及可逆 IP 占位符），且会在 MySSH 界面提示用户。",
+                    "description": "读取 MySSH 指定终端（默认当前活跃终端）最近 N 行输出（1~200 行，默认 100 行）。输出强制脱敏凭据/密钥/Token/PII（开启隐藏 IP 时同时映射 IPv4 为可逆占位符），且会在 MySSH 界面提示用户。",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "tab_id": {
                                 "type": "string",
-                                "description": "可选，目标终端 tab_id（来自 list_terminals）；省略则读取当前活跃终端"
+                                "description": "可选，目标终端 tab_id（来自 list_terminals 或 open_terminal）；省略则读取当前活跃终端"
                             },
                             "lines": {
                                 "type": "integer",
@@ -861,13 +1068,13 @@ fn handle_tools_list(id: &Value) -> Value {
                 },
                 {
                     "name": "run_terminal_command",
-                    "description": "申请在 MySSH 当前可见终端中执行一条单行 shell 命令。高危命令会自动拦截；其他命令会先弹出审批卡由用户人工批准（可编辑命令或随时 Ctrl+C 中止），在可见终端实时执行后返回强制公网级脱敏的结果。严禁运行无限阻塞或全屏交互命令（如 tail -f、vim、less、htop）。",
+                    "description": "申请在 MySSH 当前可见终端中执行一条单行 shell 命令。高危命令会自动拦截；其他命令会先弹出审批卡由用户人工批准（可编辑命令或随时 Ctrl+C 中止），在可见终端实时执行后返回脱敏结果。严禁运行无限阻塞或全屏交互命令（如 tail -f、vim、less、htop）。",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "tab_id": {
                                 "type": "string",
-                                "description": "可选，目标终端 tab_id（来自 list_terminals）；省略则使用当前活跃终端"
+                                "description": "可选，目标终端 tab_id（来自 list_terminals 或 open_terminal）；省略则使用当前活跃终端"
                             },
                             "command": {
                                 "type": "string",
@@ -939,6 +1146,8 @@ fn handle_tools_call(id: &Value, params: &Value, shared: &SharedState) -> Value 
 
     match tool_name {
         "list_terminals" => call_list_terminals(id, shared),
+        "list_hosts" => call_list_hosts(id, &args, shared),
+        "open_terminal" => call_open_terminal(id, &args, shared),
         "read_terminal" => call_read_terminal(id, &args, shared),
         "run_terminal_command" => call_run_terminal_command(id, &args, shared),
         _ => json!({
@@ -952,18 +1161,38 @@ fn handle_tools_call(id: &Value, params: &Value, shared: &SharedState) -> Value 
     }
 }
 
+fn encoding_preference_str(enc: &EncodingPreference) -> &'static str {
+    match enc {
+        EncodingPreference::Auto => "auto",
+        EncodingPreference::Utf8 => "utf8",
+        EncodingPreference::Gbk => "gbk",
+    }
+}
+
 fn call_list_terminals(id: &Value, shared: &SharedState) -> Value {
+    let mask_ips = shared.effective_redaction_tier() == ModelTier::Public;
     let snapshots = shared.terminals.lock().unwrap().clone();
     let mut items = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
-        let redacted_label = shared.redact_public(&snap.label).redacted_text;
+        let redacted_label = shared.redact_for_mcp(&snap.label).redacted_text;
         let redacted_cwd = snap
             .cwd
             .as_deref()
-            .map(|c| shared.redact_public(c).redacted_text);
+            .map(|c| shared.redact_for_mcp(c).redacted_text);
+        let redacted_host_key = snap
+            .host_key
+            .as_deref()
+            .map(|h| shared.redact_for_mcp(h).redacted_text);
+        let redacted_host_name = snap
+            .host_name
+            .as_deref()
+            .map(|h| shared.redact_for_mcp(h).redacted_text);
         items.push(json!({
             "tab_id": snap.tab_id,
             "label": redacted_label,
+            "host_key": redacted_host_key,
+            "host_name": redacted_host_name,
+            "user": snap.user,
             "is_local": snap.is_local,
             "cwd": redacted_cwd,
             "encoding": snap.encoding,
@@ -972,9 +1201,457 @@ fn call_list_terminals(id: &Value, shared: &SharedState) -> Value {
             "redacted": true
         }));
     }
+    let note = if mask_ips {
+        "已开启严格脱敏（隐藏 IPv4 为会话级占位符，同时脱敏凭据/PII）"
+    } else {
+        "当前为凭据脱敏模式（始终脱敏凭据/PII，保留 IPv4 便于核对目标主机）"
+    };
     let body = serde_json::to_string_pretty(&json!({
         "terminals": items,
-        "note": "标签与目录中的 IPv4/敏感信息已采用会话级公网脱敏映射"
+        "mask_ips": mask_ips,
+        "note": note
+    }))
+    .unwrap_or_else(|_| "{}".to_string());
+    tool_ok(id, body)
+}
+
+fn call_list_hosts(id: &Value, args: &Value, shared: &SharedState) -> Value {
+    let raw_query = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let hosts = match shared.load_hosts() {
+        Ok(h) => h,
+        Err(e) => return tool_err(id, format!("加载主机列表失败: {}", e)),
+    };
+
+    let restored_query = raw_query.map(|q| shared.restore_ip_placeholders(q).to_lowercase());
+    let mask_ips = shared.effective_redaction_tier() == ModelTier::Public;
+
+    let mut items = Vec::new();
+    for h in hosts {
+        if let Some(ref q) = restored_query {
+            let matched = h.host.to_lowercase().contains(q)
+                || h.host_name.to_lowercase().contains(q)
+                || h.display_name
+                    .as_deref()
+                    .is_some_and(|dn| dn.to_lowercase().contains(q))
+                || h.group.to_lowercase().contains(q)
+                || h.notes.to_lowercase().contains(q)
+                || h.user.to_lowercase().contains(q)
+                || h.aliases.iter().any(|a| a.to_lowercase().contains(q));
+            if !matched {
+                continue;
+            }
+        }
+
+        let safe_host = shared.redact_for_mcp(&h.host).redacted_text;
+        let safe_host_name = shared.redact_for_mcp(&h.host_name).redacted_text;
+        let safe_display_name = h
+            .display_name
+            .as_deref()
+            .map(|s| shared.redact_for_mcp(s).redacted_text);
+        let safe_group = shared.redact_for_mcp(&h.group).redacted_text;
+        let safe_notes = shared.redact_for_mcp(&h.notes).redacted_text;
+        let has_proxy_jump = h
+            .proxy_jump
+            .as_deref()
+            .is_some_and(|pj| !pj.trim().is_empty());
+
+        items.push(json!({
+            "host": safe_host,
+            "host_name": safe_host_name,
+            "user": h.user,
+            "port": h.port,
+            "display_name": safe_display_name,
+            "group": safe_group,
+            "notes": safe_notes,
+            "encoding": encoding_preference_str(&h.encoding),
+            "has_proxy_jump": has_proxy_jump
+        }));
+    }
+
+    let activity_msg = match raw_query {
+        Some(q) => format!("MCP 查询了主机列表（筛选：{}，命中 {} 台）", q, items.len()),
+        None => format!("MCP 查询了主机列表（共 {} 台）", items.len()),
+    };
+    shared.emit_event(
+        "mcp-activity",
+        McpActivityEvent {
+            kind: "read".to_string(),
+            message: activity_msg,
+            terminal_label: None,
+        },
+    );
+
+    let body = serde_json::to_string_pretty(&json!({
+        "hosts": items,
+        "total": items.len(),
+        "mask_ips": mask_ips
+    }))
+    .unwrap_or_else(|_| "{}".to_string());
+    tool_ok(id, body)
+}
+
+fn call_open_terminal(id: &Value, args: &Value, shared: &SharedState) -> Value {
+    let raw_host = args
+        .get("host")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if raw_host.is_empty() {
+        return tool_err(
+            id,
+            "参数 host 不能为空，请传入已配置的主机名/IP 或 \"local\"（可先调用 list_hosts 查看可用主机）"
+                .to_string(),
+        );
+    }
+
+    let user_filter = args
+        .get("user")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let reuse_existing = args
+        .get("reuse_existing")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let is_local_req = raw_host.eq_ignore_ascii_case("local")
+        || raw_host == "本机终端"
+        || raw_host == "__local__";
+
+    struct TargetSpec {
+        host_key: Option<String>,
+        host_name: Option<String>,
+        user: Option<String>,
+        port: Option<u16>,
+        display_name: String,
+        encoding: String,
+        is_local: bool,
+    }
+
+    let target = if is_local_req {
+        if reuse_existing {
+            let existing = {
+                let terminals = shared.terminals.lock().unwrap();
+                terminals
+                    .iter()
+                    .find(|t| {
+                        t.is_local
+                            && t.is_active
+                            && t.status == "connected"
+                            && t.session_id.as_deref().is_some_and(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        terminals.iter().rev().find(|t| {
+                            t.is_local
+                                && t.status == "connected"
+                                && t.session_id.as_deref().is_some_and(|s| !s.is_empty())
+                        })
+                    })
+                    .cloned()
+            };
+
+            if let Some(snap) = existing {
+                shared.bring_main_window_to_front();
+                shared.emit_event(
+                    "mcp-focus-terminal",
+                    McpFocusTerminalEvent {
+                        tab_id: snap.tab_id.clone(),
+                    },
+                );
+                shared.emit_event(
+                    "mcp-activity",
+                    McpActivityEvent {
+                        kind: "info".to_string(),
+                        message: "MCP 复用了已连接的本机终端".to_string(),
+                        terminal_label: Some(snap.label.clone()),
+                    },
+                );
+                let body = serde_json::to_string_pretty(&json!({
+                    "tab_id": snap.tab_id,
+                    "reused": true,
+                    "label": shared.redact_for_mcp(&snap.label).redacted_text,
+                    "user": snap.user.unwrap_or_else(|| "local".to_string()),
+                    "status": "connected"
+                }))
+                .unwrap_or_else(|_| "{}".to_string());
+                return tool_ok(id, body);
+            }
+        }
+
+        TargetSpec {
+            host_key: None,
+            host_name: None,
+            user: Some("local".to_string()),
+            port: None,
+            display_name: "本机终端".to_string(),
+            encoding: "utf8".to_string(),
+            is_local: true,
+        }
+    } else {
+        let resolved_host = shared.restore_ip_placeholders(raw_host);
+        let all_hosts = match shared.load_hosts() {
+            Ok(h) => h,
+            Err(e) => return tool_err(id, format!("加载主机配置失败: {}", e)),
+        };
+
+        let q_lower = resolved_host.to_lowercase();
+        let mut candidates: Vec<SshHostConfig> = all_hosts
+            .into_iter()
+            .filter(|h| {
+                h.host.to_lowercase() == q_lower
+                    || h.host_name.to_lowercase() == q_lower
+                    || h.display_name
+                        .as_deref()
+                        .is_some_and(|dn| dn.trim().to_lowercase() == q_lower)
+                    || h.aliases.iter().any(|a| a.to_lowercase() == q_lower)
+            })
+            .collect();
+
+        if let Some(u) = user_filter {
+            let u_lower = u.to_lowercase();
+            candidates.retain(|h| h.user.to_lowercase() == u_lower);
+        }
+
+        if candidates.is_empty() {
+            let safe_q = shared.redact_for_mcp(raw_host).redacted_text;
+            let user_part = user_filter
+                .map(|u| format!(" (user={})", u))
+                .unwrap_or_default();
+            return tool_err(
+                id,
+                format!(
+                    "未找到已配置的主机「{}{}」。仅允许连接已在 MySSH 配置的主机，请先调用 list_hosts 查看可用主机列表。",
+                    safe_q, user_part
+                ),
+            );
+        }
+
+        if candidates.len() > 1 {
+            let list: Vec<Value> = candidates
+                .iter()
+                .map(|h| {
+                    json!({
+                        "host": shared.redact_for_mcp(&h.host).redacted_text,
+                        "user": h.user,
+                        "display_name": h
+                            .display_name
+                            .as_deref()
+                            .map(|s| shared.redact_for_mcp(s).redacted_text),
+                    })
+                })
+                .collect();
+            let body = serde_json::to_string_pretty(&json!({
+                "error": "匹配到多条已配置主机，请指定 user 参数或更精确的 host 别名后重试",
+                "candidates": list
+            }))
+            .unwrap_or_else(|_| "匹配到多条主机，请指定 user 或精确 host 别名".to_string());
+            return tool_err(id, body);
+        }
+
+        let matched = candidates.into_iter().next().unwrap();
+        let display_name = matched
+            .display_name
+            .clone()
+            .or_else(|| matched.aliases.first().cloned())
+            .unwrap_or_else(|| matched.host.clone());
+
+        if reuse_existing {
+            let existing = {
+                let terminals = shared.terminals.lock().unwrap();
+                let is_match = |t: &&TerminalSnapshot| {
+                    if t.is_local
+                        || t.status != "connected"
+                        || !t.session_id.as_deref().is_some_and(|s| !s.is_empty())
+                    {
+                        return false;
+                    }
+                    if t.host_key
+                        .as_deref()
+                        .is_some_and(|hk| hk.eq_ignore_ascii_case(&matched.host))
+                    {
+                        return true;
+                    }
+                    t.host_name
+                        .as_deref()
+                        .is_some_and(|hn| hn.eq_ignore_ascii_case(&matched.host_name))
+                        && t.user
+                            .as_deref()
+                            .is_some_and(|u| u.eq_ignore_ascii_case(&matched.user))
+                };
+                terminals
+                    .iter()
+                    .find(|t| t.is_active && is_match(t))
+                    .or_else(|| terminals.iter().rev().find(|t| is_match(t)))
+                    .cloned()
+            };
+
+            if let Some(snap) = existing {
+                shared.bring_main_window_to_front();
+                shared.emit_event(
+                    "mcp-focus-terminal",
+                    McpFocusTerminalEvent {
+                        tab_id: snap.tab_id.clone(),
+                    },
+                );
+                shared.emit_event(
+                    "mcp-activity",
+                    McpActivityEvent {
+                        kind: "info".to_string(),
+                        message: format!("MCP 复用了已连接终端 {}", snap.label),
+                        terminal_label: Some(snap.label.clone()),
+                    },
+                );
+                let body = serde_json::to_string_pretty(&json!({
+                    "tab_id": snap.tab_id,
+                    "reused": true,
+                    "label": shared.redact_for_mcp(&snap.label).redacted_text,
+                    "user": snap.user.unwrap_or_else(|| matched.user.clone()),
+                    "status": "connected"
+                }))
+                .unwrap_or_else(|_| "{}".to_string());
+                return tool_ok(id, body);
+            }
+        }
+
+        TargetSpec {
+            host_key: Some(matched.host),
+            host_name: Some(matched.host_name),
+            user: Some(matched.user),
+            port: Some(matched.port),
+            display_name,
+            encoding: if matched.encoding == EncodingPreference::Gbk {
+                "gbk".to_string()
+            } else {
+                "utf8".to_string()
+            },
+            is_local: false,
+        }
+    };
+
+    let request_id = Uuid::new_v4().to_string();
+    let (tx, rx) = mpsc::channel::<McpOpenTerminalOutcome>();
+    shared
+        .pending_open_requests
+        .lock()
+        .unwrap()
+        .insert(request_id.clone(), tx);
+
+    let auto_approve = shared.config.lock().unwrap().auto_open_configured_host;
+    shared.bring_main_window_to_front();
+    shared.emit_event(
+        "mcp-open-terminal-request",
+        McpOpenTerminalRequestEvent {
+            request_id: request_id.clone(),
+            host_key: target.host_key.clone(),
+            host_name: target.host_name.clone(),
+            user: target.user.clone(),
+            port: target.port,
+            display_name: target.display_name.clone(),
+            is_local: target.is_local,
+            auto_approve,
+        },
+    );
+
+    let outcome = match rx.recv_timeout(OPEN_TERMINAL_TIMEOUT) {
+        Ok(o) => o,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            shared
+                .pending_open_requests
+                .lock()
+                .unwrap()
+                .remove(&request_id);
+            shared.emit_event(
+                "mcp-open-terminal-status",
+                McpOpenTerminalStatusEvent {
+                    request_id,
+                    status: "timeout".to_string(),
+                    message: Some("等待用户确认打开终端超时（3 分钟），已自动拒绝".to_string()),
+                },
+            );
+            return tool_err(
+                id,
+                "[连接超时] 等待用户在 MySSH 界面确认打开终端超过 180 秒，已自动拒绝".to_string(),
+            );
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            shared
+                .pending_open_requests
+                .lock()
+                .unwrap()
+                .remove(&request_id);
+            return tool_err(
+                id,
+                "[连接取消] MySSH 服务已停止或连接通道已关闭".to_string(),
+            );
+        }
+    };
+
+    if !outcome.approved {
+        return tool_err(
+            id,
+            outcome
+                .error
+                .unwrap_or_else(|| "[用户拒绝] 用户已在 MySSH 界面拒绝打开该终端连接".to_string()),
+        );
+    }
+
+    if let Some(err) = outcome.error.filter(|s| !s.trim().is_empty()) {
+        return tool_err(id, format!("[连接失败] {}", err));
+    }
+
+    let Some(new_tab_id) = outcome.tab_id.filter(|s| !s.trim().is_empty()) else {
+        return tool_err(id, "[连接失败] 未获取到新建终端的 tab_id".to_string());
+    };
+    let new_session_id = outcome.session_id.filter(|s| !s.trim().is_empty());
+
+    // Immediately upsert the new terminal into SharedState so follow-up calls
+    // (e.g. run_terminal_command / read_terminal) never race with frontend sync debounce.
+    {
+        let mut terminals = shared.terminals.lock().unwrap();
+        for t in terminals.iter_mut() {
+            t.is_active = false;
+        }
+        if let Some(existing) = terminals.iter_mut().find(|t| t.tab_id == new_tab_id) {
+            existing.session_id = new_session_id.or_else(|| existing.session_id.clone());
+            existing.status = "connected".to_string();
+            existing.is_active = true;
+            if existing.host_key.is_none() {
+                existing.host_key = target.host_key.clone();
+            }
+            if existing.host_name.is_none() {
+                existing.host_name = target.host_name.clone();
+            }
+            if existing.user.is_none() {
+                existing.user = target.user.clone();
+            }
+        } else {
+            terminals.push(TerminalSnapshot {
+                tab_id: new_tab_id.clone(),
+                session_id: new_session_id,
+                label: target.display_name.clone(),
+                is_local: target.is_local,
+                cwd: None,
+                encoding: target.encoding,
+                status: "connected".to_string(),
+                is_active: true,
+                host_key: target.host_key,
+                host_name: target.host_name,
+                user: target.user.clone(),
+            });
+        }
+    }
+
+    let body = serde_json::to_string_pretty(&json!({
+        "tab_id": new_tab_id,
+        "reused": false,
+        "label": shared.redact_for_mcp(&target.display_name).redacted_text,
+        "user": target.user,
+        "status": "connected"
     }))
     .unwrap_or_else(|_| "{}".to_string());
     tool_ok(id, body)
@@ -1009,8 +1686,14 @@ fn call_read_terminal(id: &Value, args: &Value, shared: &SharedState) -> Value {
         Err(e) => return tool_err(id, format!("读取终端输出失败: {}", e)),
     };
 
-    let redaction = shared.redact_public(&raw);
-    let safe_label = shared.redact_public(&terminal.label).redacted_text;
+    let tier = shared.effective_redaction_tier();
+    let tier_tag = if tier == ModelTier::Public {
+        "public-tier"
+    } else {
+        "internal-tier"
+    };
+    let redaction = shared.redact_for_mcp(&raw);
+    let safe_label = shared.redact_for_mcp(&terminal.label).redacted_text;
     let redact_note = if redaction.total_redactions > 0 {
         format!("，已脱敏 {} 处", redaction.total_redactions)
     } else {
@@ -1022,7 +1705,7 @@ fn call_read_terminal(id: &Value, args: &Value, shared: &SharedState) -> Value {
         McpActivityEvent {
             kind: "read".to_string(),
             message: format!(
-                "MCP 读取了 {} 最近 {} 行（已强脱敏{}）",
+                "MCP 读取了 {} 最近 {} 行（已脱敏{}）",
                 terminal.label, lines, redact_note
             ),
             terminal_label: Some(terminal.label.clone()),
@@ -1031,17 +1714,18 @@ fn call_read_terminal(id: &Value, args: &Value, shared: &SharedState) -> Value {
 
     let output = if redaction.redacted_text.is_empty() {
         format!(
-            "[terminal: {} | tab_id: {} | lines: 0 | redactions: 0]\n(当前终端暂无输出)",
-            safe_label, terminal.tab_id
+            "[terminal: {} | tab_id: {} | lines: 0 | redactions: 0 ({})]\n(当前终端暂无输出)",
+            safe_label, terminal.tab_id, tier_tag
         )
     } else {
         let actual_lines = redaction.redacted_text.lines().count();
         format!(
-            "[terminal: {} | tab_id: {} | lines: {} | redactions: {} (public-tier)]\n{}",
+            "[terminal: {} | tab_id: {} | lines: {} | redactions: {} ({})]\n{}",
             safe_label,
             terminal.tab_id,
             actual_lines,
             redaction.total_redactions,
+            tier_tag,
             redaction.redacted_text
         )
     };
@@ -1241,16 +1925,22 @@ fn call_run_terminal_command(id: &Value, args: &Value, shared: &SharedState) -> 
         }
     };
 
+    let tier = shared.effective_redaction_tier();
+    let tier_tag = if tier == ModelTier::Public {
+        "public-tier"
+    } else {
+        "internal-tier"
+    };
     let keywords = shared.custom_keywords();
     let existing_map = shared.reverse_map.lock().unwrap().clone();
     let result = ai_assistant::redact_terminal_command_outcome(
         &final_command,
         outcome,
-        &ModelTier::Public,
+        &tier,
         &keywords,
         Some(&existing_map),
     );
-    {
+    if tier == ModelTier::Public {
         let mut map = shared.reverse_map.lock().unwrap();
         for (k, v) in &result.redaction.reverse_map {
             map.insert(k.clone(), v.clone());
@@ -1276,8 +1966,8 @@ fn call_run_terminal_command(id: &Value, args: &Value, shared: &SharedState) -> 
         },
     );
 
-    let safe_label = shared.redact_public(&terminal.label).redacted_text;
-    let safe_cmd = shared.redact_public(&final_command).redacted_text;
+    let safe_label = shared.redact_for_mcp(&terminal.label).redacted_text;
+    let safe_cmd = shared.redact_for_mcp(&final_command).redacted_text;
 
     let mut meta = vec![
         format!("terminal={}", safe_label),
@@ -1296,8 +1986,8 @@ fn call_run_terminal_command(id: &Value, args: &Value, shared: &SharedState) -> 
         meta.push("truncated=true".to_string());
     }
     meta.push(format!(
-        "redactions={} (public-tier)",
-        result.redaction.total_redactions
+        "redactions={} ({})",
+        result.redaction.total_redactions, tier_tag
     ));
 
     let text = format!("[{}]\n{}", meta.join(" | "), result.redaction.redacted_text);
@@ -1341,11 +2031,24 @@ mod tests {
     }
 
     fn new_test_manager(pty: Arc<PtyManager>, token: &str) -> McpServerManager {
-        let cfg = McpConfig {
-            enabled: true,
-            port: DEFAULT_MCP_PORT,
-            token: token.to_string(),
-        };
+        new_test_manager_with_config(
+            pty,
+            McpConfig {
+                enabled: true,
+                port: DEFAULT_MCP_PORT,
+                token: token.to_string(),
+                mask_ips: false,
+                auto_open_configured_host: false,
+            },
+            None,
+        )
+    }
+
+    fn new_test_manager_with_config(
+        pty: Arc<PtyManager>,
+        cfg: McpConfig,
+        hosts: Option<Vec<SshHostConfig>>,
+    ) -> McpServerManager {
         McpServerManager {
             shared: Arc::new(SharedState {
                 pty,
@@ -1355,10 +2058,49 @@ mod tests {
                 terminals: Mutex::new(Vec::new()),
                 reverse_map: Mutex::new(HashMap::new()),
                 pending_approvals: Mutex::new(HashMap::new()),
+                pending_open_requests: Mutex::new(HashMap::new()),
                 persist_to_disk: false,
+                test_hosts: Mutex::new(hosts),
             }),
             server: Mutex::new(None),
         }
+    }
+
+    fn sample_hosts() -> Vec<SshHostConfig> {
+        vec![
+            SshHostConfig {
+                host: "10.20.30.40".to_string(),
+                aliases: vec!["prod-api".to_string()],
+                host_name: "10.20.30.40".to_string(),
+                user: "root".to_string(),
+                port: 22,
+                identity_file: Some("/Users/secret/.ssh/id_prod_ed25519".to_string()),
+                proxy_jump: Some("bastion.internal".to_string()),
+                from_ssh_config: true,
+                display_name: Some("生产 API 节点 10.20.30.40".to_string()),
+                group: "内网 10.20.30.x".to_string(),
+                notes: "主库节点 10.20.30.40".to_string(),
+                encoding: EncodingPreference::Utf8,
+                favorite: true,
+                last_connected: None,
+            },
+            SshHostConfig {
+                host: "10.20.30.40-apps".to_string(),
+                aliases: vec![],
+                host_name: "10.20.30.40".to_string(),
+                user: "apps".to_string(),
+                port: 22,
+                identity_file: Some("/Users/secret/.ssh/id_apps".to_string()),
+                proxy_jump: None,
+                from_ssh_config: true,
+                display_name: Some("应用账号节点".to_string()),
+                group: "内网 10.20.30.x".to_string(),
+                notes: "应用发布账号".to_string(),
+                encoding: EncodingPreference::Auto,
+                favorite: false,
+                last_connected: None,
+            },
+        ]
     }
 
     fn send_mock_http(
@@ -1470,8 +2212,24 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["list_terminals", "read_terminal", "run_terminal_command"]
+            vec![
+                "list_terminals",
+                "list_hosts",
+                "open_terminal",
+                "read_terminal",
+                "run_terminal_command"
+            ]
         );
+    }
+
+    #[test]
+    fn test_legacy_mcp_config_deserialization_defaults() {
+        let legacy = r#"{"enabled":true,"port":31942,"token":"0123456789abcdef0123456789abcdef"}"#;
+        let cfg: McpConfig = serde_json::from_str(legacy).unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.port, 31942);
+        assert!(!cfg.mask_ips);
+        assert!(!cfg.auto_open_configured_host);
     }
 
     #[test]
@@ -1503,7 +2261,7 @@ mod tests {
     }
 
     #[test]
-    fn test_read_terminal_enforces_public_redaction_and_ip_consistency() {
+    fn test_read_terminal_default_preserves_ip_and_redacts_secrets() {
         let pty = Arc::new(PtyManager::new());
         pty.insert_test_recent_output(
             "sess-1",
@@ -1512,7 +2270,8 @@ mod tests {
              phone 13912345678 retry 10.20.30.40\n",
         );
 
-        let mgr = new_test_manager(pty, "test-token-redact-0123456789abcde");
+        // Default mask_ips = false
+        let mgr = new_test_manager(pty, "test-token-default-0123456789abcd");
         mgr.sync_terminals(vec![TerminalSnapshot {
             tab_id: "tab-1".to_string(),
             session_id: Some("sess-1".to_string()),
@@ -1522,6 +2281,79 @@ mod tests {
             encoding: "utf8".to_string(),
             status: "connected".to_string(),
             is_active: true,
+            host_key: Some("10.20.30.40".to_string()),
+            host_name: Some("10.20.30.40".to_string()),
+            user: Some("root".to_string()),
+        }]);
+
+        let auth = Some("Bearer test-token-default-0123456789abcd");
+
+        let list_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "list_terminals", "arguments": {} }
+        })
+        .to_string();
+        let (code, body) = send_mock_http(&mgr, "POST", "/mcp", auth, Some(&list_payload));
+        assert_eq!(code, 200);
+        let list_val: Value = serde_json::from_str(&body).unwrap();
+        let list_text = list_val["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(list_text.contains("prod-10.20.30.40"));
+        assert!(!list_text.contains("<IP_1>"));
+
+        let read_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "read_terminal", "arguments": { "lines": 50 } }
+        })
+        .to_string();
+        let (code, body) = send_mock_http(&mgr, "POST", "/mcp", auth, Some(&read_payload));
+        assert_eq!(code, 200);
+        let read_val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(read_val["result"]["isError"], false);
+        let text = read_val["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("TopSecret99"));
+        assert!(!text.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!text.contains("13912345678"));
+        assert!(text.contains("10.20.30.40"));
+        assert!(!text.contains("<IP_1>"));
+    }
+
+    #[test]
+    fn test_read_terminal_mask_ips_true_enforces_public_redaction_and_ip_consistency() {
+        let pty = Arc::new(PtyManager::new());
+        pty.insert_test_recent_output(
+            "sess-1",
+            "INFO connecting jdbc:mysql://root:TopSecret99@10.20.30.40:3306/app\n\
+             Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload\n\
+             phone 13912345678 retry 10.20.30.40\n",
+        );
+
+        let mgr = new_test_manager_with_config(
+            pty,
+            McpConfig {
+                enabled: true,
+                port: DEFAULT_MCP_PORT,
+                token: "test-token-redact-0123456789abcde".to_string(),
+                mask_ips: true,
+                auto_open_configured_host: false,
+            },
+            None,
+        );
+        mgr.sync_terminals(vec![TerminalSnapshot {
+            tab_id: "tab-1".to_string(),
+            session_id: Some("sess-1".to_string()),
+            label: "prod-10.20.30.40".to_string(),
+            is_local: false,
+            cwd: Some("/home/apps".to_string()),
+            encoding: "utf8".to_string(),
+            status: "connected".to_string(),
+            is_active: true,
+            host_key: Some("10.20.30.40".to_string()),
+            host_name: Some("10.20.30.40".to_string()),
+            user: Some("root".to_string()),
         }]);
 
         let auth = Some("Bearer test-token-redact-0123456789abcde");
@@ -1559,6 +2391,244 @@ mod tests {
         assert!(!text.contains("13912345678"));
         assert!(!text.contains("10.20.30.40"));
         assert!(text.contains("<IP_1>"));
+    }
+
+    #[test]
+    fn test_list_hosts_hides_identity_file_and_supports_filter_and_mask_ips() {
+        let pty = Arc::new(PtyManager::new());
+        let mgr = new_test_manager_with_config(
+            pty,
+            McpConfig {
+                enabled: true,
+                port: DEFAULT_MCP_PORT,
+                token: "test-token-hosts-0123456789abcdef".to_string(),
+                mask_ips: true,
+                auto_open_configured_host: false,
+            },
+            Some(sample_hosts()),
+        );
+        let auth = Some("Bearer test-token-hosts-0123456789abcdef");
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "list_hosts",
+                "arguments": { "query": "apps" }
+            }
+        })
+        .to_string();
+        let (code, body) = send_mock_http(&mgr, "POST", "/mcp", auth, Some(&payload));
+        assert_eq!(code, 200);
+        let val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["result"]["isError"], false);
+        let text = val["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("id_apps"));
+        assert!(!text.contains("identity_file"));
+        assert!(!text.contains("10.20.30.40"));
+        assert!(text.contains("<IP_1>"));
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["total"], 1);
+        assert_eq!(parsed["hosts"][0]["user"], "apps");
+        assert_eq!(parsed["hosts"][0]["has_proxy_jump"], false);
+    }
+
+    #[test]
+    fn test_open_terminal_rejects_unconfigured_host_and_ambiguous_multi_user() {
+        let pty = Arc::new(PtyManager::new());
+        let mgr = new_test_manager_with_config(
+            pty,
+            McpConfig {
+                enabled: true,
+                port: DEFAULT_MCP_PORT,
+                token: "test-token-open-0123456789abcdef0".to_string(),
+                mask_ips: false,
+                auto_open_configured_host: false,
+            },
+            Some(sample_hosts()),
+        );
+        let auth = Some("Bearer test-token-open-0123456789abcdef0");
+
+        // Unconfigured host -> isError: true
+        let unconf_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "open_terminal",
+                "arguments": { "host": "192.168.99.99" }
+            }
+        })
+        .to_string();
+        let (code, body) = send_mock_http(&mgr, "POST", "/mcp", auth, Some(&unconf_payload));
+        assert_eq!(code, 200);
+        let val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["result"]["isError"], true);
+        let text = val["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("list_hosts"), "expected list_hosts hint: {}", text);
+
+        // Ambiguous IP with two users (root & apps) and no user specified -> isError: true with candidates
+        let ambig_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "open_terminal",
+                "arguments": { "host": "10.20.30.40" }
+            }
+        })
+        .to_string();
+        let (code, body) = send_mock_http(&mgr, "POST", "/mcp", auth, Some(&ambig_payload));
+        assert_eq!(code, 200);
+        let val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["result"]["isError"], true);
+        let text = val["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["candidates"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_open_terminal_reuses_existing_connected_terminal() {
+        let pty = Arc::new(PtyManager::new());
+        let mgr = new_test_manager_with_config(
+            pty,
+            McpConfig {
+                enabled: true,
+                port: DEFAULT_MCP_PORT,
+                token: "test-token-reuse-0123456789abcdef".to_string(),
+                mask_ips: false,
+                auto_open_configured_host: false,
+            },
+            Some(sample_hosts()),
+        );
+        mgr.sync_terminals(vec![TerminalSnapshot {
+            tab_id: "tab-apps-1".to_string(),
+            session_id: Some("sess-apps-1".to_string()),
+            label: "应用账号节点".to_string(),
+            is_local: false,
+            cwd: Some("/home/apps".to_string()),
+            encoding: "utf8".to_string(),
+            status: "connected".to_string(),
+            is_active: false,
+            host_key: Some("10.20.30.40-apps".to_string()),
+            host_name: Some("10.20.30.40".to_string()),
+            user: Some("apps".to_string()),
+        }]);
+
+        let auth = Some("Bearer test-token-reuse-0123456789abcdef");
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": {
+                "name": "open_terminal",
+                "arguments": {
+                    "host": "10.20.30.40",
+                    "user": "apps",
+                    "reuse_existing": true
+                }
+            }
+        })
+        .to_string();
+
+        let (code, body) = send_mock_http(&mgr, "POST", "/mcp", auth, Some(&payload));
+        assert_eq!(code, 200);
+        let val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["result"]["isError"], false);
+        let text = val["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["tab_id"], "tab-apps-1");
+        assert_eq!(parsed["reused"], true);
+        assert_eq!(parsed["user"], "apps");
+        assert_eq!(parsed["status"], "connected");
+    }
+
+    #[test]
+    fn test_open_terminal_restores_ip_placeholder_and_completes_new_connection() {
+        let pty = Arc::new(PtyManager::new());
+        let mgr = Arc::new(new_test_manager_with_config(
+            pty,
+            McpConfig {
+                enabled: true,
+                port: DEFAULT_MCP_PORT,
+                token: "test-token-newopen-0123456789abcd".to_string(),
+                mask_ips: true,
+                auto_open_configured_host: false,
+            },
+            Some(sample_hosts()),
+        ));
+        let auth = Some("Bearer test-token-newopen-0123456789abcd");
+
+        // 1. Call list_hosts first so <IP_1> -> 10.20.30.40 is populated in reverse_map
+        let list_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 50,
+            "method": "tools/call",
+            "params": { "name": "list_hosts", "arguments": {} }
+        })
+        .to_string();
+        let (code, body) = send_mock_http(&mgr, "POST", "/mcp", auth, Some(&list_payload));
+        assert_eq!(code, 200);
+        assert!(body.contains("<IP_1>"));
+
+        // 2. Spawn a helper thread that waits for the pending open request and completes it
+        let mgr_bg = Arc::clone(&mgr);
+        let completer = thread::spawn(move || {
+            for _ in 0..100 {
+                let req_id = {
+                    let map = mgr_bg.shared.pending_open_requests.lock().unwrap();
+                    map.keys().next().cloned()
+                };
+                if let Some(id) = req_id {
+                    mgr_bg
+                        .complete_open_terminal(
+                            &id,
+                            true,
+                            Some("tab-new-99".to_string()),
+                            Some("sess-new-99".to_string()),
+                            None,
+                        )
+                        .unwrap();
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for pending_open_requests");
+        });
+
+        let open_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "tools/call",
+            "params": {
+                "name": "open_terminal",
+                "arguments": {
+                    "host": "<IP_1>",
+                    "user": "root",
+                    "reuse_existing": false
+                }
+            }
+        })
+        .to_string();
+        let (code, body) = send_mock_http(&mgr, "POST", "/mcp", auth, Some(&open_payload));
+        completer.join().unwrap();
+        assert_eq!(code, 200);
+        let val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["result"]["isError"], false);
+        let text = val["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["tab_id"], "tab-new-99");
+        assert_eq!(parsed["reused"], false);
+        assert_eq!(parsed["user"], "root");
+        assert_eq!(parsed["status"], "connected");
+        assert!(!text.contains("10.20.30.40"));
+        assert!(text.contains("<IP_1>"));
+
+        // 3. Verify the newly opened terminal is immediately resolvable in SharedState
+        let resolved = mgr.shared.resolve_terminal(Some("tab-new-99")).unwrap();
+        assert_eq!(resolved.session_id.as_deref(), Some("sess-new-99"));
+        assert_eq!(resolved.host_key.as_deref(), Some("10.20.30.40"));
     }
 
     #[test]
